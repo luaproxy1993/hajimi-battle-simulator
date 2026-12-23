@@ -38,11 +38,24 @@ const SKILLS: SkillDef[] = [
   { id: "glare", name: "王之斜视", keys: "4 / R", desc: "斜视 +1 · 每层提升减伤", color: "#e0ac1b", icon: "👑" },
 ];
 
-const GCD = 0.48;
+const GCD = 0.36;
+const BUFFER_WINDOW = 0.16; // 冷却末尾的输入缓冲窗口
+const BURST_PER_SKILL = 16;
+const BURST_PER_PUNCH = 20;
+const QTE_DUR = 3.5;
+const QTE_MAX_HITS = 30; // 达到 MAX 后进入终结一击
+const QTE_TIERS = [
+  { min: 0, name: "Lv.1 碎冰连打", color: "#8fe9ff" },
+  { min: 8, name: "Lv.2 星尘风暴", color: "#b8a6ff" },
+  { min: 17, name: "Lv.3 战神降临", color: "#ffd166" },
+  { min: QTE_MAX_HITS, name: "MAX 绝对零度基米爆裂!!", color: "#ff7be0" },
+];
+const qteTier = (hits: number): number => { let t = 0; for (let i = 0; i < QTE_TIERS.length; i++) if (hits >= QTE_TIERS[i].min) t = i; return t; };
 const STAGE_W = 960;
 const STAGE_H = 540;
 
 interface SideState { hp: number; maxHp: number; atk: number; hiss: number; glare: number; gcd: number; combo: number; comboT: number }
+interface Shot { x0: number; y0: number; x1: number; y1: number; t: number; dur: number; arc: number; size: number; hue: number }
 interface Particle { x: number; y: number; vx: number; vy: number; life: number; max: number; size: number; color: string; kind: "spark" | "ring" | "bubble" | "star" | "smoke" | "ray"; g: number; rot: number }
 interface FloatText { x: number; y: number; vy: number; life: number; max: number; text: string; color: string; size: number; stroke: string }
 interface Anim { kind: SkillId | "hit" | "ko"; t: number; dur: number }
@@ -275,6 +288,37 @@ class Synth {
     });
     if (big) [523, 659, 784].forEach((f: number) => this.osc("sawtooth", f, f, t + 0.13 * 6, 0.9, 0.08, s, 0.03));
   }
+  crystal(hit: number): void {
+    const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    const t = ctx.currentTime; const s = this.sfx;
+    const up = Math.pow(2, Math.min(hit, 30) / 22);
+    this.osc("sine", 200 * up, 50, t, 0.16, 0.9, s);
+    this.noise(t, 0.07, 0.5, "lowpass", 4000, 400, s);
+    this.osc("triangle", 1800 * up, 3600 * up, t + 0.01, 0.12, 0.16, s, 0.002);
+    this.noise(t, 0.12, 0.22, "highpass", 5000, 11000, s);
+    [1, 1.5, 2.25].forEach((m: number, i: number) => this.osc("sine", 2400 * m * up, 2400 * m * up, t + i * 0.015, 0.1, 0.05, s, 0.002));
+  }
+  chargeReady(): void {
+    const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    const t = ctx.currentTime; const s = this.sfx;
+    [880, 1109, 1319, 1760, 2217].forEach((f: number, i: number) => this.osc("triangle", f, f, t + i * 0.06, 0.3, 0.16, s, 0.005));
+  }
+  qteStart(): void {
+    const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    const t = ctx.currentTime; const s = this.sfx;
+    this.osc("sawtooth", 120, 1400, t, 0.5, 0.25, s, 0.05);
+    this.noise(t, 0.5, 0.35, "bandpass", 600, 6000, s, 1.2);
+    [1318, 1760, 2093, 2637].forEach((f: number, i: number) => this.osc("sine", f, f * 1.01, t + 0.25 + i * 0.05, 0.5, 0.14, s, 0.003));
+  }
+  finisher(): void {
+    const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    const t = ctx.currentTime; const s = this.sfx;
+    this.osc("sine", 160, 24, t + 0.12, 1.4, 1.3, s);
+    this.noise(t + 0.12, 1.1, 0.9, "lowpass", 5000, 80, s);
+    this.noise(t, 0.12, 0.3, "highpass", 3000, 9000, s);
+    this.osc("sawtooth", 90, 30, t + 0.12, 0.9, 0.35, s);
+    [1568, 2093, 2637, 3136, 4186].forEach((f: number, i: number) => this.osc("triangle", f, f * 0.98, t + 0.14 + i * 0.04, 0.7, 0.12, s, 0.003));
+  }
   deny(): void {
     const ctx = this.ensure(); if (!ctx || !this.sfx) return;
     this.osc("square", 180, 120, ctx.currentTime, 0.06, 0.08, this.sfx);
@@ -315,6 +359,17 @@ interface Battle {
   bubbles: { side: Side; t: number }[];
   intro: number;
   hitstop: number;
+  buf: SkillId | null;
+  burst: number;
+  burstReady: boolean;
+  qte: "none" | "active" | "finish";
+  qteT: number;
+  qteHits: number;
+  qteTierShown: number;
+  finishT: number;
+  finishDmg: number;
+  shots: Shot[];
+  ddCount: number;
 }
 
 function mkSide(hp: number, atk: number): SideState {
@@ -339,7 +394,7 @@ const CSS_LINES: string[] = [
 ".hb-floor::before { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, rgba(255,255,255,.05) 0 2px, transparent 2px 60px), repeating-linear-gradient(0deg, rgba(255,255,255,.05) 0 2px, transparent 2px 34px); transform: perspective(300px) rotateX(55deg); transform-origin: bottom; }",
 ".hb-plat { position: absolute; border-radius: 50%; background: radial-gradient(ellipse at 50% 40%, rgba(255,220,140,.55), rgba(255,140,60,.35) 55%, rgba(120,50,160,.15) 75%, transparent 78%); }",
 ".hb-plat::after { content: ''; position: absolute; inset: 12%; border-radius: 50%; border: 3px dashed rgba(255,255,255,.28); }",
-".hb-fighter { position: absolute; transform-origin: 50% 100%; will-change: transform, filter; pointer-events: none; }",
+".hb-fighter { z-index: 2; position: absolute; transform-origin: 50% 100%; will-change: transform, filter; pointer-events: none; }",
 ".hb-fighter img { pointer-events: none; }",
 ".hb-spr { position: relative; width: 100%; height: 100%; display: flex; align-items: flex-end; justify-content: center; }",
 ".hb-spr > * { max-width: 100%; max-height: 100%; }",
@@ -393,6 +448,41 @@ const CSS_LINES: string[] = [
 "@keyframes hb-flicker { 0% { opacity: .75; transform: translateX(-50%) scale(1); } 100% { opacity: 1; transform: translateX(-50%) scale(1.06, 1.02); } }",
 "@keyframes hb-pulse { 0%,100% { opacity: .6; } 50% { opacity: 1; } }",
 "@keyframes hb-pop { from { transform: scale(.6); opacity: 0; } to { transform: scale(1); opacity: 1; } }",
+".hb-skill.hb-punch { animation: hb-btn-punch .26s cubic-bezier(.2,1.6,.4,1); }",
+".hb-pring { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; border: 3px solid rgba(255,255,255,.95); pointer-events: none; animation: hb-pring .4s ease-out forwards; }",
+".hb-pspark { position: absolute; width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px; border-radius: 2px; background: #fff7c2; box-shadow: 0 0 8px #ffd166; pointer-events: none; animation: hb-pspark .4s ease-out forwards; }",
+".hb-burst { position: relative; margin-top: 12px; padding: 8px 12px 10px; border-radius: 16px; background: linear-gradient(90deg, rgba(40,30,110,.92), rgba(20,60,120,.92)); border: 2px solid rgba(160,230,255,.45); color: #fff; }",
+".hb-burst-head { display: flex; justify-content: space-between; font-weight: 900; font-size: 14px; color: #bff6ff; text-shadow: 0 0 10px rgba(120,220,255,.8); margin-bottom: 5px; }",
+".hb-burst-bar { position: relative; height: 18px; border-radius: 99px; background: #0b0a2a; border: 2px solid rgba(255,255,255,.35); overflow: hidden; }",
+".hb-burst-fill { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(90deg, #4cc9ff, #b8a6ff, #fff1b0); box-shadow: 0 0 14px rgba(140,230,255,.9); transition: width .12s ease-out; }",
+".hb-burst-shine { position: absolute; inset: 0; background: linear-gradient(110deg, transparent 30%, rgba(255,255,255,.45) 50%, transparent 70%); background-size: 220% 100%; animation: hb-shine 1.6s linear infinite; pointer-events: none; }",
+".hb-burst-bar.ready { border-color: #fff1b0; box-shadow: 0 0 18px rgba(255,230,140,.9); }",
+".hb-burst-bar.ready .hb-burst-fill { background: linear-gradient(90deg, #7cf0ff, #ffffff, #ffd166, #ff7be0); background-size: 300% 100%; animation: hb-shine 1s linear infinite; }",
+".hb-burst-go { display: block; width: 100%; margin-top: 8px; border: none; border-radius: 14px; padding: 12px 10px; font-family: inherit; font-weight: 900; font-size: clamp(17px, 3vw, 26px); color: #071a33; cursor: pointer; background: linear-gradient(90deg, #9ff3ff, #ffffff, #ffe08a, #9ff3ff); background-size: 300% 100%; animation: hb-shine 1.2s linear infinite, hb-go-pulse .6s ease-in-out infinite alternate; box-shadow: 0 6px 0 #1d6fa8, 0 0 30px rgba(150,235,255,.9); touch-action: manipulation; }",
+".hb-burst-go small { font-size: .62em; margin-left: 6px; opacity: .8; }",
+".hb-burst-go:active { transform: translateY(4px); box-shadow: 0 2px 0 #1d6fa8, 0 0 30px rgba(150,235,255,.9); }",
+".hb-qte { position: relative; margin-top: 12px; padding: 10px 12px 12px; border-radius: 18px; color: #fff; cursor: pointer; touch-action: manipulation; background: radial-gradient(ellipse at 50% 0%, #1d3f7a, #0a1238 70%); border: 3px solid #9ff3ff; box-shadow: 0 0 30px rgba(140,230,255,.6), inset 0 0 30px rgba(120,200,255,.25); animation: hb-pop .2s ease-out; }",
+".hb-qte-head { display: flex; justify-content: space-between; font-weight: 900; font-size: clamp(14px, 2.4vw, 20px); color: #dffaff; }",
+".hb-qte-time { color: #ffe08a; }",
+".hb-qte-tier { text-align: center; font-weight: 900; font-size: clamp(16px, 3vw, 26px); margin: 4px 0; text-shadow: 0 2px 0 #04122a, 0 0 16px currentColor; }",
+".hb-qte-bar { position: relative; height: 22px; border-radius: 99px; background: #050a24; border: 2px solid rgba(255,255,255,.45); overflow: hidden; }",
+".hb-qte-bar i { position: absolute; top: 0; bottom: 0; width: 2px; background: rgba(255,255,255,.6); }",
+".hb-qte-fill { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(90deg, #4cc9ff, #b8a6ff, #ffd166, #ff7be0); transition: width .08s linear; box-shadow: 0 0 16px rgba(160,235,255,.9); }",
+".hb-qte-timer { position: relative; height: 6px; margin-top: 5px; border-radius: 99px; background: rgba(255,255,255,.15); overflow: hidden; }",
+".hb-qte-timer > div { position: absolute; left: 0; top: 0; bottom: 0; background: #ffe08a; }",
+".hb-qte-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; width: 100%; margin-top: 10px; padding: 12px; border: 3px solid #fff; border-radius: 18px; font-family: inherit; font-weight: 900; font-size: clamp(14px, 2.4vw, 20px); color: #fff; cursor: pointer; background: radial-gradient(circle at 50% 30%, #5ad8ff, #2a5bd7 60%, #1a2a8a); box-shadow: 0 7px 0 #0c1a5a, 0 0 26px rgba(120,220,255,.8); touch-action: manipulation; }",
+".hb-qte-btn:active { transform: translateY(5px) scale(.98); box-shadow: 0 2px 0 #0c1a5a, 0 0 40px rgba(200,245,255,1); }",
+".hb-qte-btn-hits { font-size: clamp(26px, 5vw, 44px); line-height: 1; color: #fff6c2; text-shadow: 0 3px 0 #0c1a5a, 0 0 18px rgba(255,240,160,.9); }",
+".hb-qte-cine { position: absolute; inset: 0; z-index: 1; pointer-events: none; background: radial-gradient(ellipse at 50% 50%, rgba(10,30,80,.35), rgba(2,6,30,.78)); animation: hb-pop .25s ease-out; }",
+".hb-qte-lines { position: absolute; inset: -40%; background: repeating-conic-gradient(from 0deg at 50% 50%, rgba(170,235,255,.22) 0deg 1.5deg, transparent 1.5deg 7deg); animation: hb-spin 6s linear infinite; }",
+".hb-qte-title { position: absolute; left: 0; right: 0; bottom: 2%; transform: rotate(-2deg); text-align: center; font-weight: 900; font-size: clamp(16px, 3.4vw, 36px); color: rgba(225,250,255,.8); letter-spacing: 2px; text-shadow: 0 4px 0 #0a3a7a, 0 0 26px rgba(140,230,255,.9); }",
+".hb-qte-hits { position: absolute; z-index: 4; left: 50%; top: 62%; transform: translateX(-50%); font-weight: 900; font-size: clamp(14px, 2.4vw, 22px); pointer-events: none; text-shadow: 0 3px 0 #04122a, 0 0 18px currentColor; }",
+".hb-qte-hits b { font-size: 2.2em; margin-right: 4px; }",
+"@keyframes hb-btn-punch { 0% { transform: scale(1); } 35% { transform: scale(.9, .84) translateY(4px); } 70% { transform: scale(1.06, 1.08); } 100% { transform: scale(1); } }",
+"@keyframes hb-pring { from { transform: scale(.4); opacity: 1; } to { transform: scale(7); opacity: 0; } }",
+"@keyframes hb-pspark { from { transform: translate(0,0) scale(1); opacity: 1; } to { transform: translate(var(--dx), var(--dy)) scale(.2); opacity: 0; } }",
+"@keyframes hb-shine { from { background-position: 200% 0; } to { background-position: -100% 0; } }",
+"@keyframes hb-go-pulse { from { filter: brightness(1); } to { filter: brightness(1.18); } }",
 "@keyframes hb-title { 0%,100% { transform: rotate(-2deg) scale(1); } 50% { transform: rotate(2deg) scale(1.03); } }",
 ];
 const CSS = CSS_LINES.join("\n");
@@ -404,8 +494,12 @@ export default function HajimiBattle() {
   const [pick, setPick] = useState<string>("maodie");
   const [oppPick, setOppPick] = useState<string>("laowu");
   const [muted, setMuted] = useState<boolean>(false);
-  const [synthBgm, setSynthBgm] = useState<boolean>(false);
-  const synthBgmRef = useRef<boolean>(false);
+  const [bgmOn, setBgmOn] = useState<boolean>(false);
+  const bgmOnRef = useRef<boolean>(false);
+  const audioUnlockedRef = useRef<boolean>(false);
+  const userPausedRef = useRef<boolean>(false);
+  const programmaticPauseRef = useRef<boolean>(false);
+  const mutedRef = useRef<boolean>(false);
   const [stageIdx, setStageIdx] = useState<number>(0);
   const [ladder, setLadder] = useState<string[]>([]);
   const [enemyId, setEnemyId] = useState<string>("laowu");
@@ -435,6 +529,90 @@ export default function HajimiBattle() {
     return synthRef.current;
   }, []);
 
+  const findBgm = (): HTMLAudioElement | null => {
+    const root = rootRef.current;
+    const a = (root ? root.querySelector("audio") : null) ?? document.querySelector("audio");
+    return a as HTMLAudioElement | null;
+  };
+  const setBgmState = (on: boolean): void => { bgmOnRef.current = on; setBgmOn(on); };
+
+  // 默认开启声音：在玩家第一次点击 / 触摸 / 按键时解锁 Web Audio，并自动播放 BGM
+  const unlockAudio = useCallback((): void => {
+    const s = synth();
+    s.ensure();
+    if (mutedRef.current) { audioUnlockedRef.current = true; return; }
+    const a = findBgm();
+    if (a) {
+      a.loop = true;
+      a.volume = 0.42;
+      a.muted = false;
+      if (a.paused && !userPausedRef.current) {
+        const p = a.play();
+        if (p && typeof p.then === "function") {
+          p.then(() => { audioUnlockedRef.current = true; s.stopMusic(); setBgmState(true); }).catch(() => {
+            // 真实音频暂时无法播放时，退回合成 BGM，保证有音乐
+            if (!s.playing) s.startMusic();
+            setBgmState(true);
+          });
+        }
+      } else if (!a.paused) { audioUnlockedRef.current = true; setBgmState(true); }
+    } else {
+      if (!s.playing) s.startMusic();
+      audioUnlockedRef.current = true;
+      setBgmState(true);
+    }
+  }, [synth]);
+
+  useEffect(() => {
+    const onGesture = (ev: Event): void => {
+      const t = ev.target as HTMLElement | null;
+      if (t && typeof t.closest === "function" && t.closest("[data-hb-mute]")) return;
+      unlockAudio();
+    };
+    window.addEventListener("pointerdown", onGesture, true);
+    window.addEventListener("keydown", onGesture, true);
+    window.addEventListener("touchend", onGesture, true);
+    return () => {
+      window.removeEventListener("pointerdown", onGesture, true);
+      window.removeEventListener("keydown", onGesture, true);
+      window.removeEventListener("touchend", onGesture, true);
+    };
+  }, [unlockAudio]);
+
+  // 监听真实 BGM 播放器：玩家手动播放时关掉合成 BGM，并同步状态
+  useEffect(() => {
+    let bound: HTMLAudioElement | null = null;
+    const onPlay = (): void => {
+      const s = synth();
+      s.stopMusic();
+      userPausedRef.current = false;
+      if (bound) { bound.loop = true; bound.volume = 0.42; bound.muted = mutedRef.current; }
+      setBgmState(true);
+    };
+    const onPause = (): void => {
+      if (programmaticPauseRef.current) { programmaticPauseRef.current = false; return; }
+      if (bound && bound.ended) return;
+      userPausedRef.current = true;
+      setBgmState(false);
+    };
+    const tryBind = (): void => {
+      if (bound) return;
+      const a = findBgm();
+      if (!a) return;
+      bound = a;
+      a.loop = true;
+      a.volume = 0.42;
+      a.addEventListener("play", onPlay);
+      a.addEventListener("pause", onPause);
+    };
+    tryBind();
+    const iv = window.setInterval(tryBind, 500);
+    return () => {
+      window.clearInterval(iv);
+      if (bound) { bound.removeEventListener("play", onPlay); bound.removeEventListener("pause", onPause); }
+    };
+  }, [synth, screen]);
+
   const byId = useCallback((id: string): Fighter => FIGHTERS.find((f: Fighter) => f.id === id) ?? FIGHTERS[0], []);
 
   useEffect(() => {
@@ -460,6 +638,8 @@ export default function HajimiBattle() {
       enemyTimer: 2.2, enemyNext: "punch", enemyTele: 0,
       enemyInterval: Math.max(0.8, 1.9 - stage * 0.15),
       stage, bubbles: [], intro: 1.5, hitstop: 0,
+      buf: null, burst: 0, burstReady: false, qte: "none", qteT: 0, qteHits: 0, qteTierShown: 0,
+      finishT: 0, finishDmg: 0, shots: [], ddCount: 0,
     };
     battleRef.current = b;
     roundStartRef.current = { ...runRef.current };
@@ -472,7 +652,7 @@ export default function HajimiBattle() {
     const s = synth();
     s.ensure();
     s.click();
-    if (synthBgmRef.current) s.startMusic(); else s.stopMusic();
+    unlockAudio();
     runRef.current = emptyRun();
     if (mode === "gauntlet") {
       const rest = FIGHTERS.filter((f: Fighter) => f.id !== pick).map((f: Fighter) => f.id);
@@ -484,7 +664,7 @@ export default function HajimiBattle() {
       setLadder([opp]);
       startRound(pick, opp, 0, 1);
     }
-  }, [mode, pick, oppPick, startRound, synth]);
+  }, [mode, pick, oppPick, startRound, synth, unlockAudio]);
 
   const burst = (b: Battle, x: number, y: number, n: number, colors: string[], speed: number, kind: Particle["kind"], size = 6, life = 0.5, g = 600): void => {
     for (let i = 0; i < n; i++) {
@@ -504,8 +684,26 @@ export default function HajimiBattle() {
     const me = side === "p" ? b.p : b.e;
     const foe = side === "p" ? b.e : b.p;
     const foeSide: Side = side === "p" ? "e" : "p";
-    if (me.gcd > 0) { if (side === "p") synth().deny(); return; }
+    if (side === "p" && b.qte !== "none") return;
+    if (me.gcd > 0) {
+      if (side === "p") {
+        if (me.gcd <= BUFFER_WINDOW) b.buf = skill; // 输入缓冲：冷却一结束立刻出招
+        else synth().deny();
+      }
+      return;
+    }
     me.gcd = GCD;
+    if (side === "p") {
+      b.buf = null;
+      if (!b.burstReady) {
+        b.burst = Math.min(100, b.burst + (skill === "punch" ? BURST_PER_PUNCH : BURST_PER_SKILL));
+        if (b.burst >= 100) {
+          b.burstReady = true;
+          synth().chargeReady();
+          float(b, STAGE_W * 0.5, STAGE_H * 0.5, "✨ 钻石星尘槽充满！", "#9ff3ff", 40, 1.1, "#062a4a");
+        }
+      }
+    }
     const s = synth();
     const mp = posOf(side);
     const fp = posOf(foeSide);
@@ -593,6 +791,119 @@ export default function HajimiBattle() {
     }
   }, [synth]);
 
+  const koCheck = (bb: Battle): void => {
+    if (bb.e.hp <= 0 && !bb.over) {
+      bb.over = true;
+      bb.overT = 0;
+      bb.winner = "p";
+      bb.shake = 26;
+      bb.qte = "none";
+      const fp = posOf("e");
+      burst(bb, fp.x, fp.y, 60, ["#ffffff", "#ffd166", "#ff5e5e", "#7cf0ff"], 600, "star", 10, 1.2, 400);
+      synth().ko();
+    }
+  };
+
+  const startQte = useCallback((): void => {
+    const b = battleRef.current;
+    if (!b || b.over || b.intro > 0 || screenRef.current !== "battle") return;
+    if (!b.burstReady || b.qte !== "none") return;
+    b.qte = "active";
+    b.qteT = QTE_DUR;
+    b.qteHits = 0;
+    b.qteTierShown = 0;
+    b.buf = null;
+    b.flash = 0.5;
+    b.flashColor = "#bff6ff";
+    b.shake = 14;
+    b.pAnim = { kind: "glare", t: 0, dur: 0.7 };
+    float(b, STAGE_W * 0.5, STAGE_H * 0.3, "钻石星尘基米拳！！", "#bff6ff", 58, 1.2, "#062a4a");
+    synth().qteStart();
+    window.setTimeout(() => { document.querySelector(".hb-qte")?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, 80);
+    setTick((x: number) => x + 1);
+  }, [synth]);
+
+  const qteTap = useCallback((): void => {
+    const b = battleRef.current;
+    if (!b || b.over || b.qte !== "active") return;
+    b.qteHits += 1;
+    const n = b.qteHits;
+    const pp = posOf("p");
+    const fp = posOf("e");
+    const run = runRef.current;
+    b.shots.push({
+      x0: pp.x + 30 + Math.random() * 30, y0: pp.y - 40 - Math.random() * 40,
+      x1: fp.x + (Math.random() - 0.5) * 70, y1: fp.y - 10 + (Math.random() - 0.5) * 70,
+      t: 0, dur: 0.13 + Math.random() * 0.05, arc: (Math.random() - 0.5) * 120, size: 22 + Math.random() * 10, hue: n % 3,
+    });
+    const edr = drOf(b.e.glare);
+    let dmg = b.p.atk * 0.22 * (1 + 0.32 * b.p.hiss) * (1 - edr);
+    dmg = Math.max(1, Math.round(dmg * (0.9 + Math.random() * 0.2)));
+    b.e.hp = Math.max(0, b.e.hp - dmg);
+    run.dealt += dmg;
+    b.eAnim = b.e.hp <= 0 ? { kind: "ko", t: 0, dur: 1.2 } : { kind: "hit", t: 0, dur: 0.16 };
+    if (n % 2 === 1) b.pAnim = { kind: "punch", t: 0.12, dur: 0.3 };
+    const ix = fp.x + (Math.random() - 0.5) * 60;
+    const iy = fp.y + (Math.random() - 0.5) * 60;
+    burst(b, ix, iy, 10, ["#ffffff", "#9ff3ff", "#7cc8ff", "#ffe9a3", "#d8c8ff"], 380, "spark", 6, 0.4, 300);
+    burst(b, ix, iy, 5, ["#e8fbff", "#a6ecff", "#ffffff"], 260, "star", 7, 0.6, 200);
+    b.parts.push({ x: ix, y: iy, vx: 0, vy: 0, life: 0.22, max: 0.22, size: 26, color: n % 2 ? "#bff6ff" : "#fff1b0", kind: "ring", g: 0, rot: 0 });
+    float(b, fp.x + (Math.random() - 0.5) * 110, fp.y - 60 + (Math.random() - 0.5) * 50, String(dmg), n % 2 ? "#bff6ff" : "#fff4c2", 26, 0.6, "#062a4a");
+    b.shake = Math.max(b.shake, 6 + Math.min(n, 30) * 0.15);
+    synth().crystal(n);
+    const tier = qteTier(n);
+    if (tier > b.qteTierShown) {
+      b.qteTierShown = tier;
+      float(b, STAGE_W * 0.5, STAGE_H * 0.22, QTE_TIERS[tier].name, QTE_TIERS[tier].color, 44, 0.9, "#062a4a");
+      b.flash = 0.25; b.flashColor = "#dffaff";
+    }
+    if (b.e.hp <= 0) { koCheck(b); setTick((x: number) => x + 1); return; }
+    if (n >= QTE_MAX_HITS) endQte();
+    setTick((x: number) => x + 1);
+  }, [synth]);
+
+  const endQte = (): void => {
+    const b = battleRef.current;
+    if (!b || b.qte !== "active") return;
+    b.qte = "finish";
+    b.finishT = 0;
+    b.hitstop = 0.28;
+    b.flash = 0.9;
+    b.flashColor = "#ffffff";
+    setTick((x: number) => x + 1);
+  };
+
+  const doFinisher = (b: Battle): void => {
+    const fp = posOf("e");
+    const run = runRef.current;
+    const edr = drOf(b.e.glare);
+    const base = b.p.atk * 2.6;
+    let dmg = base * (1 + 0.32 * b.p.hiss) * (1 + 0.08 * b.qteHits) * (1 - edr);
+    dmg = Math.max(1, Math.round(dmg));
+    b.finishDmg = dmg;
+    b.e.hp = Math.max(0, b.e.hp - dmg);
+    run.dealt += dmg;
+    run.maxHit = Math.max(run.maxHit, dmg);
+    b.ddCount += 1;
+    b.eAnim = b.e.hp <= 0 ? { kind: "ko", t: 0, dur: 1.2 } : { kind: "hit", t: 0, dur: 0.7 };
+    b.pAnim = { kind: "punch", t: 0, dur: 0.5 };
+    b.shake = 42;
+    b.hitstop = 0.16;
+    b.flash = 0.8;
+    b.flashColor = "#e6fbff";
+    for (let i = 0; i < 3; i++) b.parts.push({ x: fp.x, y: fp.y, vx: 0, vy: 0, life: 0.7 + i * 0.15, max: 0.7 + i * 0.15, size: 60 + i * 30, color: i % 2 ? "#9ff3ff" : "#fff1b0", kind: "ring", g: 0, rot: 0 });
+    for (let i = 0; i < 16; i++) b.parts.push({ x: fp.x, y: fp.y, vx: 0, vy: 0, life: 0.6, max: 0.6, size: 260, color: i % 2 ? "#bff6ff" : "#fff6d0", kind: "ray", g: 0, rot: (i / 16) * Math.PI * 2 });
+    burst(b, fp.x, fp.y, 70, ["#ffffff", "#9ff3ff", "#7cc8ff", "#ffe9a3", "#d8c8ff"], 760, "star", 12, 1.3, 300);
+    burst(b, fp.x, fp.y, 50, ["#ffffff", "#bff6ff", "#ffd166"], 820, "spark", 9, 0.9, 400);
+    float(b, fp.x, fp.y - 90, String(dmg), "#e6fbff", 96, 1.8, "#062a4a");
+    float(b, STAGE_W * 0.5, STAGE_H * 0.2, b.qteHits >= QTE_MAX_HITS ? "绝对零度基米爆裂！！" : "钻石星尘·终结一击！", "#fff1b0", 46, 1.5, "#3d2a00");
+    float(b, STAGE_W * 0.5, STAGE_H * 0.3, b.qteHits + " HIT!!", "#bff6ff", 34, 1.4, "#062a4a");
+    synth().finisher();
+    b.burst = 0;
+    b.burstReady = false;
+    if (b.e.hp <= 0) koCheck(b);
+  };
+
   const chooseEnemySkill = (b: Battle): SkillId => {
     const e = b.e;
     const p = b.p;
@@ -622,13 +933,28 @@ export default function HajimiBattle() {
       if (b.hitstop > 0) { b.hitstop -= dt; dt *= 0.15; }
       if (b.intro > 0) b.intro -= dt;
       else if (!b.over) { b.time += dt; runRef.current.time += dt; }
+      if (b.qte === "active") {
+        b.qteT -= dt;
+        if (b.qteT <= 0) { b.qteT = 0; endQte(); }
+      } else if (b.qte === "finish") {
+        b.finishT += dt;
+        if (b.finishT >= 0.3 && b.finishDmg === 0) doFinisher(b);
+        if (b.finishT >= 1.0) { b.qte = "none"; b.finishDmg = 0; }
+      }
+      for (const sh of b.shots) sh.t += dt;
+      b.shots = b.shots.filter((sh: Shot) => sh.t < sh.dur + 0.12);
       for (const sd of [b.p, b.e]) {
         if (sd.gcd > 0) sd.gcd = Math.max(0, sd.gcd - dt);
         if (sd.comboT > 0) { sd.comboT -= dt; if (sd.comboT <= 0) sd.combo = 0; }
       }
       if (b.pAnim) { b.pAnim.t += dt; if (b.pAnim.t >= b.pAnim.dur && b.pAnim.kind !== "ko") b.pAnim = null; }
       if (b.eAnim) { b.eAnim.t += dt; if (b.eAnim.t >= b.eAnim.dur && b.eAnim.kind !== "ko") b.eAnim = null; }
-      if (!b.over && b.intro <= 0) {
+      if (b.buf && b.p.gcd <= 0 && b.qte === "none" && !b.over && b.intro <= 0) {
+        const sk = b.buf;
+        b.buf = null;
+        useSkill("p", sk);
+      }
+      if (!b.over && b.intro <= 0 && b.qte === "none") {
         b.enemyTimer -= dt;
         if (b.enemyTimer <= 0.55 && b.enemyTele === 0) {
           b.enemyNext = chooseEnemySkill(b);
@@ -687,13 +1013,22 @@ export default function HajimiBattle() {
     const onKey = (ev: globalThis.KeyboardEvent): void => {
       if (screenRef.current !== "battle") return;
       const k = ev.key.toLowerCase();
+      const bb = battleRef.current;
+      if (bb && bb.qte === "active") {
+        if (k === " " || k === "enter" || ["1", "2", "3", "4", "q", "w", "e", "r"].includes(k)) {
+          ev.preventDefault();
+          qteTap();
+        }
+        return;
+      }
+      if (k === " " && bb && bb.burstReady && bb.qte === "none") { ev.preventDefault(); if (!ev.repeat) startQte(); return; }
       const map: Record<string, SkillId> = { "1": "punch", q: "punch", "2": "hiss", w: "hiss", "3": "gum", e: "gum", "4": "glare", r: "glare" };
       const sk = map[k];
       if (sk && !ev.repeat) { ev.preventDefault(); useSkill("p", sk); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [useSkill]);
+  }, [useSkill, qteTap, startQte]);
 
   useEffect(() => () => { synthRef.current?.stopMusic(); }, []);
 
@@ -702,7 +1037,18 @@ export default function HajimiBattle() {
     s.ensure();
     const m = !muted;
     setMuted(m);
+    mutedRef.current = m;
     s.setMuted(m);
+    const a = findBgm();
+    if (a) a.muted = m;
+    if (m) {
+      s.stopMusic();
+      if (a && !a.paused) { programmaticPauseRef.current = true; a.pause(); }
+      setBgmState(false);
+    } else {
+      userPausedRef.current = false;
+      unlockAudio();
+    }
   };
 
   const nextRound = (): void => {
@@ -721,22 +1067,34 @@ export default function HajimiBattle() {
     prevScreen.current = screen;
   }, [screen, synth]);
 
+  useEffect(() => {
+    if (screen === "select" || !audioUnlockedRef.current || mutedRef.current || userPausedRef.current) return;
+    const id = window.setTimeout(() => { if (!mutedRef.current && !userPausedRef.current) unlockAudio(); }, 60);
+    return () => window.clearTimeout(id);
+  }, [screen, unlockAudio]);
+
   const retry = (): void => {
     synth().click();
     startRound(pick, enemyId, stageIdx, ladder.length);
   };
-  const toggleSynthBgm = (): void => {
+  const toggleBgm = (): void => {
     const s = synth();
     s.ensure();
     s.click();
-    const on = !synthBgmRef.current;
-    synthBgmRef.current = on;
-    setSynthBgm(on);
-    if (on) s.startMusic(); else s.stopMusic();
+    const a = findBgm();
+    if (bgmOnRef.current) {
+      userPausedRef.current = true;
+      s.stopMusic();
+      if (a && !a.paused) { programmaticPauseRef.current = true; a.pause(); }
+      setBgmState(false);
+    } else {
+      userPausedRef.current = false;
+      if (mutedRef.current) { mutedRef.current = false; setMuted(false); s.setMuted(false); if (a) a.muted = false; }
+      unlockAudio();
+    }
   };
   const toSelect = (): void => {
     synth().click();
-    synth().stopMusic();
     battleRef.current = null;
     setScreen("select");
   };
@@ -754,6 +1112,33 @@ export default function HajimiBattle() {
     if (oppPick === id) setOppPick(FIGHTERS.find((f: Fighter) => f.id !== id)?.id ?? id);
   };
 
+  const punchFx = (el: HTMLElement, cx: number, cy: number): void => {
+    el.classList.remove("hb-punch");
+    void el.offsetWidth;
+    el.classList.add("hb-punch");
+    const rect = el.getBoundingClientRect();
+    const x = cx > 0 ? cx - rect.left : rect.width / 2;
+    const y = cy > 0 ? cy - rect.top : rect.height / 2;
+    const ring = document.createElement("span");
+    ring.className = "hb-pring";
+    ring.style.left = x + "px";
+    ring.style.top = y + "px";
+    el.appendChild(ring);
+    window.setTimeout(() => ring.remove(), 420);
+    for (let i = 0; i < 6; i++) {
+      const sp = document.createElement("span");
+      sp.className = "hb-pspark";
+      const a = (i / 6) * Math.PI * 2 + Math.random() * 0.6;
+      const d = 26 + Math.random() * 22;
+      sp.style.left = x + "px";
+      sp.style.top = y + "px";
+      sp.style.setProperty("--dx", (Math.cos(a) * d).toFixed(1) + "px");
+      sp.style.setProperty("--dy", (Math.sin(a) * d).toFixed(1) + "px");
+      el.appendChild(sp);
+      window.setTimeout(() => sp.remove(), 420);
+    }
+  };
+
   const skillBtn = (sk: SkillDef): ReactNode => {
     const g = b && screen === "battle" ? b.p.gcd / GCD : 0;
     return (
@@ -761,7 +1146,7 @@ export default function HajimiBattle() {
         key={sk.id}
         className="hb-skill"
         style={{ background: "linear-gradient(180deg, " + sk.color + ", " + shade(sk.color) + ")" }}
-        onPointerDown={(ev: PointerEvent<HTMLButtonElement>) => { ev.preventDefault(); useSkill("p", sk.id); }}
+        onPointerDown={(ev: PointerEvent<HTMLButtonElement>) => { ev.preventDefault(); punchFx(ev.currentTarget, ev.clientX, ev.clientY); useSkill("p", sk.id); }}
         onKeyDown={(ev: KeyboardEvent<HTMLButtonElement>) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); useSkill("p", sk.id); } }}
       >
         <span className="kb">{sk.keys}</span>
@@ -853,7 +1238,7 @@ export default function HajimiBattle() {
                 {m === "gauntlet" ? "🏆 战神车轮战" : "⚔️ 自由单挑"}
               </button>
             ))}
-            <button className="hb-btn alt" onClick={toggleMute}>{muted ? "🔇 已静音" : "🔊 音效开启"}</button>
+            <button className="hb-btn alt" data-hb-mute="1" onClick={toggleMute}>{muted ? "🔇 静音" : "🔊 音效/配乐：开"}</button>
           </div>
           <div style={{ textAlign: "center", fontSize: 13, opacity: .85, marginBottom: 10 }}>
             {mode === "gauntlet" ? "车轮战：连续击败其余 7 只猫梗，对手逐关变强，最后迎战最终 BOSS。" : "自由单挑：点一只猫作为你的斗士，再在别的猫卡片上点「设为对手」。"}
@@ -890,7 +1275,7 @@ export default function HajimiBattle() {
             <button className="hb-btn" style={{ fontSize: 20, padding: "13px 34px" }} onClick={beginGame}>开战！</button>
           </div>
           <div style={{ marginTop: 16, fontSize: 12, opacity: .82, textAlign: "center", lineHeight: 1.7 }}>
-            四个技能共用 0.48 秒冷却，可无限叠加：<b>基米轰拳</b>（伤害，随哈气层数暴涨）· <b>基米哈气</b>（每层 +32% 增伤）· <b>嚼口香糖</b>（回复 15% 生命）· <b>王之斜视</b>（每层提升减伤）。键盘 1/Q、2/W、3/E、4/R。
+            四个技能共用 0.36 秒冷却，可无限叠加：<b>基米轰拳</b>（伤害，随哈气层数暴涨）· <b>基米哈气</b>（每层 +32% 增伤）· <b>嚼口香糖</b>（回复 15% 生命）· <b>王之斜视</b>（每层提升减伤）。键盘 1/Q、2/W、3/E、4/R。
           </div>
         </div>
       )}
@@ -900,7 +1285,7 @@ export default function HajimiBattle() {
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, gap: 8, flexWrap: "wrap" }}>
             <div style={{ fontWeight: 900, fontSize: narrow ? 16 : 20 }}>基米斗模拟器 {gauntletWin ? "· 第 " + (stageIdx + 1) + " / " + totalStages + " 战" : "· 自由单挑"}</div>
             <div style={{ display: "flex", gap: 8 }}>
-              <button className="hb-btn alt" style={{ padding: "6px 12px", fontSize: 13 }} onClick={toggleMute}>{muted ? "🔇 静音" : "🔊 声音"}</button>
+              <button className="hb-btn alt" data-hb-mute="1" style={{ padding: "6px 12px", fontSize: 13 }} onClick={toggleMute}>{muted ? "🔇 静音" : "🔊 音效/配乐：开"}</button>
               <button className="hb-btn alt" style={{ padding: "6px 12px", fontSize: 13 }} onClick={toSelect}>↩ 选猫</button>
             </div>
           </div>
@@ -917,14 +1302,14 @@ export default function HajimiBattle() {
           <div className="hb-bgm">
             <div className="hb-bgm-info">
               <div className="hb-bgm-title">🔥 燃曲 BGM · JRPG Epic Rock Battle Theme</div>
-              <div className="hb-bgm-sub">HydroGene · OpenGameArt · CC0 公有领域 · 点 ▶ 播放，自动循环{synthBgm ? "（合成 BGM 播放中）" : ""}</div>
+              <div className="hb-bgm-sub">HydroGene · OpenGameArt · CC0 公有领域 · {bgmOn && !muted ? "🎵 自动播放中，循环" : audioUnlockedRef.current ? "⏸ 已暂停" : "🔊 默认开启：点一下任意位置即自动播放"}</div>
             </div>
             <div className="hb-bgm-player"><Audio src="asset:hajimi_battle_bgm" alt="开源二次元摇滚战斗燃曲 JRPG Epic Rock Battle Theme，作者 HydroGene，CC0" loop width="100%" /></div>
-            <button className="hb-btn alt" style={{ padding: "6px 10px", fontSize: 12, whiteSpace: "nowrap" }} onClick={toggleSynthBgm}>{synthBgm ? "🎹 关闭合成 BGM" : "🎹 换成合成 BGM"}</button>
+            <button className="hb-btn alt" style={{ padding: "6px 10px", fontSize: 12, whiteSpace: "nowrap" }} onClick={toggleBgm}>{bgmOn && !muted ? "⏸ 暂停 BGM" : "▶ 播放 BGM"}</button>
           </div>
           {narrow && b && <div className="hb-dock">{hud("p", true)}</div>}
 
-          <div className="hb-stage" ref={stageRef}>
+          <div className="hb-stage" ref={stageRef} onPointerDown={() => { const bb = battleRef.current; if (bb && bb.qte === "active") qteTap(); }}>
             <div className="hb-speed" />
             <div className="hb-speed2" />
             <div className="hb-floor" />
@@ -958,6 +1343,18 @@ export default function HajimiBattle() {
                 <div style={{ fontWeight: 900, fontSize: narrow ? 50 : 92, color: b.winner === "p" ? "#ffd166" : "#ff6b6b", textShadow: "0 6px 0 #5a1a00, 0 0 30px rgba(0,0,0,.6)", animation: "hb-pop .35s cubic-bezier(.2,1.5,.4,1)" }}>
                   {b.winner === "p" ? "K.O.!" : "被打翻了…"}
                 </div>
+              </div>
+            )}
+
+            {b && b.qte !== "none" && screen === "battle" && (
+              <div className="hb-qte-cine" aria-hidden="true">
+                <div className="hb-qte-lines" />
+                <div className="hb-qte-title">{b.qte === "finish" ? "终结一击！！" : "钻石星尘基米拳 · 疯狂连点！"}</div>
+              </div>
+            )}
+            {b && b.qte === "active" && screen === "battle" && (
+              <div className="hb-qte-hits" style={{ color: QTE_TIERS[qteTier(b.qteHits)].color }}>
+                <b>{b.qteHits}</b> HIT!!
               </div>
             )}
 
@@ -1015,11 +1412,46 @@ export default function HajimiBattle() {
             )}
           </div>
 
-          <div className="hb-skills">
+          {b && screen === "battle" && b.qte === "none" && (
+            <div className="hb-burst">
+              <div className="hb-burst-head">
+                <span>✨ 钻石星尘槽</span>
+                <span>{b.burstReady ? "已充满！" : Math.round(b.burst) + "%"}</span>
+              </div>
+              <div className={"hb-burst-bar" + (b.burstReady ? " ready" : "")}>
+                <div className="hb-burst-fill" style={{ width: b.burst + "%" }} />
+                <div className="hb-burst-shine" />
+              </div>
+              {b.burstReady && !b.over && (
+                <button className="hb-burst-go" onPointerDown={(ev: PointerEvent<HTMLButtonElement>) => { ev.preventDefault(); startQte(); }}>
+                  ⚡ 发动：钻石星尘基米拳！<small>(空格 / 点击)</small>
+                </button>
+              )}
+            </div>
+          )}
+          {b && b.qte !== "none" && screen === "battle" && (
+            <div className="hb-qte" onPointerDown={(ev: PointerEvent<HTMLDivElement>) => { ev.preventDefault(); qteTap(); }}>
+              <div className="hb-qte-head">
+                <span>✨ 钻石星尘基米拳 · 疯狂连点！</span>
+                <span className="hb-qte-time">{b.qte === "active" ? b.qteT.toFixed(1) + "s" : "终结！"}</span>
+              </div>
+              <div className="hb-qte-tier" style={{ color: QTE_TIERS[qteTier(b.qteHits)].color }}>{QTE_TIERS[qteTier(b.qteHits)].name}</div>
+              <div className="hb-qte-bar">
+                <div className="hb-qte-fill" style={{ width: Math.min(100, (b.qteHits / QTE_MAX_HITS) * 100) + "%" }} />
+                {[8, 17].map((m: number) => <i key={m} style={{ left: (m / QTE_MAX_HITS) * 100 + "%" }} />)}
+              </div>
+              <div className="hb-qte-timer"><div style={{ width: (b.qte === "active" ? (b.qteT / QTE_DUR) * 100 : 0) + "%" }} /></div>
+              <button className="hb-qte-btn" onPointerDown={(ev: PointerEvent<HTMLButtonElement>) => { ev.preventDefault(); ev.stopPropagation(); qteTap(); }}>
+                <span className="hb-qte-btn-hits">{b.qteHits} HIT!!</span>
+                <span>👊 狂点！！（点击 / 空格 / 1-4 / QWER）</span>
+              </button>
+            </div>
+          )}
+          <div className="hb-skills" style={b && b.qte !== "none" && screen === "battle" ? { display: "none" } : undefined}>
             {SKILLS.map((sk: SkillDef) => skillBtn(sk))}
           </div>
           <div style={{ marginTop: 8, fontSize: 12, color: theme.text.secondary, textAlign: "center" }}>
-            共用冷却 0.48 秒 · 键盘 1/Q 轰拳 · 2/W 哈气 · 3/E 嚼口香糖 · 4/R 王之斜视 · 狂点叠加，爽就完事！
+            共用冷却 0.36 秒（末尾 0.16 秒可提前按，自动接招） · 键盘 1/Q 轰拳 · 2/W 哈气 · 3/E 嚼口香糖 · 4/R 王之斜视 · 攒满 ✨ 钻石星尘槽后按空格发动狂点连击！
           </div>
         </div>
       )}
@@ -1196,6 +1628,52 @@ function drawFx(cv: HTMLCanvasElement | null, b: Battle): void {
       ctx.beginPath();
       ctx.ellipse(-sz * 0.75, sz * 0.15, sz * 0.28, sz * 0.38, 0.4, 0, Math.PI * 2);
       ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  for (const sh of b.shots) {
+    const k = clamp(sh.t / sh.dur, 0, 1);
+    const e = easeOut(k);
+    const x = sh.x0 + (sh.x1 - sh.x0) * e;
+    const y = sh.y0 + (sh.y1 - sh.y0) * e + Math.sin(e * Math.PI) * sh.arc * 0.3;
+    const ang = Math.atan2(sh.y1 - sh.y0, sh.x1 - sh.x0);
+    const fade = sh.t > sh.dur ? Math.max(0, 1 - (sh.t - sh.dur) / 0.12) : 1;
+    const sz = sh.size * (sh.t > sh.dur ? 1 + (sh.t - sh.dur) * 6 : 1);
+    ctx.save();
+    ctx.globalAlpha = fade;
+    ctx.translate(x, y);
+    ctx.rotate(ang + sh.t * 20);
+    ctx.shadowColor = sh.hue === 1 ? "#ffd166" : "#7ce8ff";
+    ctx.shadowBlur = 22;
+    const g = ctx.createLinearGradient(-sz, -sz, sz, sz);
+    if (sh.hue === 1) { g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "#ffe9a3"); g.addColorStop(1, "#ffb627"); }
+    else { g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "#bff6ff"); g.addColorStop(1, "#3aa8ff"); }
+    ctx.fillStyle = g;
+    ctx.strokeStyle = "rgba(255,255,255,.95)";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(sz * 1.25, 0);
+    ctx.lineTo(sz * 0.35, -sz * 0.75);
+    ctx.lineTo(-sz * 0.8, -sz * 0.6);
+    ctx.lineTo(-sz * 0.8, sz * 0.6);
+    ctx.lineTo(sz * 0.35, sz * 0.75);
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(sz * 0.35, -sz * 0.75); ctx.lineTo(sz * 0.1, 0); ctx.lineTo(sz * 0.35, sz * 0.75);
+    ctx.moveTo(sz * 1.25, 0); ctx.lineTo(sz * 0.1, 0);
+    ctx.stroke();
+    ctx.restore();
+    if (k < 1) {
+      ctx.save();
+      ctx.globalAlpha = 0.45;
+      ctx.strokeStyle = sh.hue === 1 ? "#ffe9a3" : "#bff6ff";
+      ctx.lineWidth = 6;
+      ctx.lineCap = "round";
+      const px = sh.x0 + (sh.x1 - sh.x0) * Math.max(0, e - 0.35);
+      const py = sh.y0 + (sh.y1 - sh.y0) * Math.max(0, e - 0.35);
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(x, y); ctx.stroke();
       ctx.restore();
     }
   }
