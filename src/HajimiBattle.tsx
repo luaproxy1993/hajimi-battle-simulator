@@ -40,8 +40,14 @@ const SKILLS: SkillDef[] = [
 
 const GCD = 0.36;
 const BUFFER_WINDOW = 0.16; // 冷却末尾的输入缓冲窗口
-const BURST_PER_SKILL = 16;
-const BURST_PER_PUNCH = 20;
+const BURST_PER_SKILL = 8; // 涨幅减半
+const BURST_PER_PUNCH = 10; // 涨幅减半
+const E_WARN_DUR = 1.3;
+const CLASH_DUR = 3.8;
+const EULT_DUR = 2.4;
+const CLASH_BACK_THRESHOLD = 85; // 敌方爆发槽 ≥85% 时会强行开大迎击
+type CineMode = "none" | "active" | "finish" | "ewarn" | "clash" | "clashend" | "eult" | "eultend";
+const enemyBurstGain = (stage: number): number => 14 + Math.min(6, stage) * (4 / 6);
 const QTE_DUR = 3.5;
 const QTE_MAX_HITS = 30; // 达到 MAX 后进入终结一击
 const QTE_TIERS = [
@@ -55,7 +61,7 @@ const STAGE_W = 960;
 const STAGE_H = 540;
 
 interface SideState { hp: number; maxHp: number; atk: number; hiss: number; glare: number; gcd: number; combo: number; comboT: number }
-interface Shot { x0: number; y0: number; x1: number; y1: number; t: number; dur: number; arc: number; size: number; hue: number }
+interface Shot { x0: number; y0: number; x1: number; y1: number; t: number; dur: number; arc: number; size: number; hue: number; foe?: boolean }
 interface Particle { x: number; y: number; vx: number; vy: number; life: number; max: number; size: number; color: string; kind: "spark" | "ring" | "bubble" | "star" | "smoke" | "ray"; g: number; rot: number }
 interface FloatText { x: number; y: number; vy: number; life: number; max: number; text: string; color: string; size: number; stroke: string }
 interface Anim { kind: SkillId | "hit" | "ko"; t: number; dur: number }
@@ -319,6 +325,36 @@ class Synth {
     this.osc("sawtooth", 90, 30, t + 0.12, 0.9, 0.35, s);
     [1568, 2093, 2637, 3136, 4186].forEach((f: number, i: number) => this.osc("triangle", f, f * 0.98, t + 0.14 + i * 0.04, 0.7, 0.12, s, 0.003));
   }
+  warn(): void {
+    const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    const t = ctx.currentTime; const s = this.sfx;
+    for (let i = 0; i < 3; i++) {
+      this.osc("sawtooth", 520, 380, t + i * 0.32, 0.26, 0.22, s, 0.01);
+      this.osc("square", 260, 190, t + i * 0.32, 0.26, 0.14, s, 0.01);
+    }
+    this.osc("sine", 60, 40, t, 1.2, 0.5, s, 0.05);
+  }
+  clashHit(n: number): void {
+    const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    const t = ctx.currentTime; const s = this.sfx;
+    const up = Math.pow(2, Math.min(n, 40) / 30);
+    this.noise(t, 0.1, 0.6, "bandpass", 1800 * up, 500, s, 1.2);
+    this.osc("sine", 220 * up, 60, t, 0.14, 0.8, s);
+    this.osc("triangle", 1600 * up, 3200 * up, t, 0.1, 0.14, s, 0.002);
+  }
+  enemyUltHit(n: number): void {
+    const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    const t = ctx.currentTime; const s = this.sfx;
+    this.osc("sine", 150 + n * 4, 40, t, 0.18, 0.9, s);
+    this.noise(t, 0.1, 0.5, "lowpass", 2500, 200, s);
+    this.osc("sawtooth", 300, 120, t, 0.1, 0.15, s);
+  }
+  guardSfx(): void {
+    const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    const t = ctx.currentTime; const s = this.sfx;
+    this.osc("triangle", 1200, 700, t, 0.07, 0.18, s);
+    this.noise(t, 0.05, 0.25, "highpass", 3000, 6000, s);
+  }
   deny(): void {
     const ctx = this.ensure(); if (!ctx || !this.sfx) return;
     this.osc("square", 180, 120, ctx.currentTime, 0.06, 0.08, this.sfx);
@@ -332,6 +368,14 @@ class Synth {
     this.osc("square", 1400, 1400, ctx.currentTime, 0.05, 0.06, this.sfx);
   }
 }
+
+const clashPoint = (pos: number): { x: number; y: number } => {
+  const k = clamp(pos, 0, 100) / 100;
+  // pos 100% = 推到敌方（右上），0% = 压到我方（左下）
+  const px = STAGE_W * 0.27, py = STAGE_H * 0.66;
+  const ex = STAGE_W * 0.74, ey = STAGE_H * 0.36;
+  return { x: px + (ex - px) * k, y: py + (ey - py) * k };
+};
 
 const clamp = (v: number, a: number, b: number): number => Math.max(a, Math.min(b, v));
 const easeOut = (x: number): number => 1 - Math.pow(1 - x, 3);
@@ -362,7 +406,7 @@ interface Battle {
   buf: SkillId | null;
   burst: number;
   burstReady: boolean;
-  qte: "none" | "active" | "finish";
+  qte: CineMode;
   qteT: number;
   qteHits: number;
   qteTierShown: number;
@@ -370,6 +414,22 @@ interface Battle {
   finishDmg: number;
   shots: Shot[];
   ddCount: number;
+  eBurst: number;
+  warnT: number;
+  clashPos: number;
+  clashT: number;
+  clashPushAcc: number;
+  clashTaps: number;
+  clashWon: boolean;
+  clashEndT: number;
+  clashForced: boolean;
+  eultT: number;
+  eultAcc: number;
+  eultHits: number;
+  guard: number;
+  guardTaps: number;
+  eultEndT: number;
+  totalStages: number;
 }
 
 function mkSide(hp: number, atk: number): SideState {
@@ -475,6 +535,45 @@ const CSS_LINES: string[] = [
 ".hb-qte-btn-hits { font-size: clamp(26px, 5vw, 44px); line-height: 1; color: #fff6c2; text-shadow: 0 3px 0 #0c1a5a, 0 0 18px rgba(255,240,160,.9); }",
 ".hb-qte-cine { position: absolute; inset: 0; z-index: 1; pointer-events: none; background: radial-gradient(ellipse at 50% 50%, rgba(10,30,80,.35), rgba(2,6,30,.78)); animation: hb-pop .25s ease-out; }",
 ".hb-qte-lines { position: absolute; inset: -40%; background: repeating-conic-gradient(from 0deg at 50% 50%, rgba(170,235,255,.22) 0deg 1.5deg, transparent 1.5deg 7deg); animation: hb-spin 6s linear infinite; }",
+".hb-cine-banner-wrap { position: absolute; z-index: 6; left: 0; right: 0; top: 50%; transform: translateY(-50%); display: flex; justify-content: center; pointer-events: none; }",
+".hb-cine-banner { position: relative; max-width: 60%; padding: 5px 18px; border-radius: 12px; text-align: center; font-weight: 900; font-size: clamp(13px, 2.6vw, 28px); color: #e9fcff; background: linear-gradient(90deg, rgba(8,30,80,.92), rgba(20,60,130,.92)); border: 2px solid #9ff3ff; box-shadow: 0 0 24px rgba(140,230,255,.7); pointer-events: none; white-space: nowrap; animation: hb-pop .25s ease-out; }",
+".hb-cine-banner.foe { color: #ffe3ee; background: linear-gradient(90deg, rgba(80,5,30,.94), rgba(70,10,90,.94)); border-color: #ff5e8a; box-shadow: 0 0 26px rgba(255,70,130,.8); animation: hb-pop .25s ease-out, hb-warn-pulse .4s ease-in-out infinite alternate; }",
+".hb-cine-banner.clash { color: #fff6d0; background: linear-gradient(90deg, rgba(10,50,110,.94), rgba(90,20,70,.94)); border-color: #ffe08a; box-shadow: 0 0 26px rgba(255,220,120,.8); }",
+".hb-warn-count { position: absolute; z-index: 6; left: 50%; top: 70%; transform: translate(-50%, -50%); font-weight: 900; font-size: clamp(30px, 7vw, 72px); color: #ff7ba8; text-shadow: 0 4px 0 #3d0010, 0 0 24px rgba(255,60,120,.9); pointer-events: none; }",
+".hb-qte-cine.foe { background: radial-gradient(ellipse at 70% 35%, rgba(120,10,50,.4), rgba(25,2,20,.8)); }",
+".hb-qte-cine.clash { background: linear-gradient(135deg, rgba(5,40,90,.7), rgba(20,5,40,.55) 50%, rgba(90,5,45,.7)); }",
+".hb-eburst-wrap { margin-top: 6px; }",
+".hb-eburst-label { display: flex; justify-content: space-between; font-size: clamp(9px, 1.3vw, 12px); font-weight: 800; color: #ff9cc0; }",
+".hb-eburst { position: relative; height: 8px; border-radius: 99px; background: rgba(0,0,0,.5); border: 1px solid rgba(255,150,190,.5); overflow: hidden; margin-top: 2px; }",
+".hb-eburst-fill { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(90deg, #8a1cc9, #ff3b6b, #ff8a3d); box-shadow: 0 0 10px rgba(255,60,130,.9); transition: width .15s ease-out; }",
+".hb-eburst.full { animation: hb-warn-pulse .35s ease-in-out infinite alternate; border-color: #fff; }",
+".hb-ewarn { margin-top: 12px; padding: 10px 12px 12px; border-radius: 18px; color: #fff; text-align: center; background: radial-gradient(ellipse at 50% 0%, #6e0f33, #2a0618 75%); border: 3px solid #ff5e8a; box-shadow: 0 0 30px rgba(255,70,130,.6); animation: hb-pop .2s ease-out; }",
+".hb-ewarn-title { font-weight: 900; font-size: clamp(15px, 2.6vw, 24px); color: #ffd0e0; text-shadow: 0 2px 0 #3d0010; }",
+".hb-ewarn-bar { position: relative; height: 8px; margin: 8px 0; border-radius: 99px; background: rgba(0,0,0,.5); overflow: hidden; }",
+".hb-ewarn-bar > div { position: absolute; right: 0; top: 0; bottom: 0; background: #ff5e8a; }",
+".hb-ewarn-sub { font-size: 13px; opacity: .9; }",
+".hb-clash-go { display: block; width: 100%; margin-top: 6px; border: none; border-radius: 14px; padding: 12px 10px; font-family: inherit; font-weight: 900; font-size: clamp(18px, 3.2vw, 28px); color: #2a0a00; cursor: pointer; background: linear-gradient(90deg, #9ff3ff, #ffffff, #ffe08a, #ff9ad5, #9ff3ff); background-size: 300% 100%; animation: hb-shine 1s linear infinite, hb-go-pulse .4s ease-in-out infinite alternate; box-shadow: 0 6px 0 #7a3a00, 0 0 30px rgba(255,220,140,.9); touch-action: manipulation; }",
+".hb-clash-go small { font-size: .62em; margin-left: 6px; opacity: .8; }",
+".hb-clash { position: relative; margin-top: 12px; padding: 10px 12px 12px; border-radius: 18px; color: #fff; cursor: pointer; touch-action: manipulation; background: linear-gradient(90deg, #4a0a2a, #1a1040 50%, #0a2a5a); border: 3px solid #ffe08a; box-shadow: 0 0 30px rgba(255,220,120,.55); animation: hb-pop .2s ease-out; }",
+".hb-clash-labels { display: flex; justify-content: space-between; font-weight: 900; font-size: clamp(11px, 1.8vw, 15px); margin: 6px 0 4px; }",
+".hb-clash-labels span:first-child { color: #bff6ff; }",
+".hb-clash-labels span:last-child { color: #ff8fb5; }",
+".hb-clash-bar { position: relative; height: 30px; border-radius: 99px; background: linear-gradient(90deg, #1d6fd1, #4cc9ff); border: 3px solid rgba(255,255,255,.6); }",
+".hb-clash-foe { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 99px 0 0 99px; background: linear-gradient(90deg, #7a1cc9, #ff3b6b); }",
+".hb-clash-mid { position: absolute; left: 50%; top: -6px; bottom: -6px; width: 3px; margin-left: -1.5px; background: rgba(255,255,255,.85); }",
+".hb-clash-knob { position: absolute; top: 50%; transform: translate(-50%, -50%); font-size: 30px; filter: drop-shadow(0 0 10px #fff); transition: left .06s linear; }",
+".hb-clash-hint { text-align: center; font-weight: 900; margin-top: 8px; color: #fff6d0; }",
+".hb-clash-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; width: 100%; margin-top: 8px; padding: 12px; border: 3px solid #fff; border-radius: 18px; font-family: inherit; font-weight: 900; font-size: clamp(13px, 2.2vw, 18px); color: #fff; cursor: pointer; background: linear-gradient(90deg, #c7255f, #6a2bd1 50%, #2a5bd7); box-shadow: 0 7px 0 #1a0a3a, 0 0 26px rgba(255,180,220,.7); touch-action: manipulation; }",
+".hb-clash-btn:active { transform: translateY(5px) scale(.98); box-shadow: 0 2px 0 #1a0a3a, 0 0 40px #fff; }",
+".hb-guard { position: relative; margin-top: 12px; padding: 10px 12px 12px; border-radius: 18px; color: #fff; cursor: pointer; touch-action: manipulation; background: radial-gradient(ellipse at 50% 0%, #5a1030, #1a0820 75%); border: 3px solid #ff5e8a; box-shadow: 0 0 30px rgba(255,70,130,.55); animation: hb-pop .2s ease-out; }",
+".hb-guard-stats { display: flex; justify-content: space-between; font-weight: 800; font-size: clamp(12px, 1.9vw, 15px); margin: 6px 0; }",
+".hb-guard-fill { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(90deg, #4cc9ff, #9ff3ff); }",
+".hb-guard-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; width: 100%; margin-top: 10px; padding: 12px; border: 3px solid #fff; border-radius: 18px; font-family: inherit; font-weight: 900; font-size: clamp(13px, 2.2vw, 18px); color: #fff; cursor: pointer; background: radial-gradient(circle at 50% 30%, #4cc9ff, #1f6fb5 65%, #123a6a); box-shadow: 0 7px 0 #0a2340, 0 0 26px rgba(120,220,255,.7); touch-action: manipulation; }",
+".hb-guard-btn:active { transform: translateY(5px) scale(.98); }",
+"@keyframes hb-warn-pulse { from { filter: brightness(1); } to { filter: brightness(1.45); } }",
+"@media (max-width: 640px) { .hb-cine-banner { max-width: 92%; white-space: normal; } .hb-cine-banner-wrap { top: 64%; } }",
+".hb-cine-banner.foe { white-space: normal; }",
+".hb-cine-banner { white-space: nowrap; }",
 ".hb-qte-title { position: absolute; left: 0; right: 0; bottom: 2%; transform: rotate(-2deg); text-align: center; font-weight: 900; font-size: clamp(16px, 3.4vw, 36px); color: rgba(225,250,255,.8); letter-spacing: 2px; text-shadow: 0 4px 0 #0a3a7a, 0 0 26px rgba(140,230,255,.9); }",
 ".hb-qte-hits { position: absolute; z-index: 4; left: 50%; top: 62%; transform: translateX(-50%); font-weight: 900; font-size: clamp(14px, 2.4vw, 22px); pointer-events: none; text-shadow: 0 3px 0 #04122a, 0 0 18px currentColor; }",
 ".hb-qte-hits b { font-size: 2.2em; margin-right: 4px; }",
@@ -629,17 +728,20 @@ export default function HajimiBattle() {
     const pf = byId(pid);
     const ef = byId(eid);
     const isBoss = stage === total - 1 && total > 1;
-    const scale = 1 + stage * 0.13 + (isBoss ? 0.22 : 0);
+    const tough = 1.25 + (stage / 6) * 0.15 + (stage >= 3 ? 0.06 : 0); // 对手更耐打：+25% → +40%+
+    const scale = (1 + stage * 0.13 + (isBoss ? 0.3 : 0)) * tough;
     const b: Battle = {
       p: mkSide(Math.round(pf.hp * 1.2), pf.atk),
-      e: mkSide(Math.round(ef.hp * scale), Math.round(ef.atk * (1 + stage * 0.06 + (isBoss ? 0.08 : 0)))),
+      e: mkSide(Math.round(ef.hp * scale), Math.round(ef.atk * (1 + stage * 0.08 + (isBoss ? 0.12 : 0)))),
       pAnim: null, eAnim: null, parts: [], floats: [], shake: 0, flash: 0, flashColor: "#fff", vignette: null,
       time: 0, over: false, overT: 0, winner: null,
       enemyTimer: 2.2, enemyNext: "punch", enemyTele: 0,
-      enemyInterval: Math.max(0.8, 1.9 - stage * 0.15),
+      enemyInterval: Math.max(0.62, 1.8 - stage * 0.18),
       stage, bubbles: [], intro: 1.5, hitstop: 0,
       buf: null, burst: 0, burstReady: false, qte: "none", qteT: 0, qteHits: 0, qteTierShown: 0,
       finishT: 0, finishDmg: 0, shots: [], ddCount: 0,
+      eBurst: 0, warnT: 0, clashPos: 50, clashT: 0, clashPushAcc: 0, clashTaps: 0, clashWon: false, clashEndT: 0, clashForced: false,
+      eultT: 0, eultAcc: 0, eultHits: 0, guard: 0, guardTaps: 0, eultEndT: 0, totalStages: total,
     };
     battleRef.current = b;
     roundStartRef.current = { ...runRef.current };
@@ -693,6 +795,9 @@ export default function HajimiBattle() {
       return;
     }
     me.gcd = GCD;
+    if (side === "e" && b.eBurst < 100) {
+      b.eBurst = Math.min(100, b.eBurst + enemyBurstGain(b.stage));
+    }
     if (side === "p") {
       b.buf = null;
       if (!b.burstReady) {
@@ -741,6 +846,7 @@ export default function HajimiBattle() {
           run.punches += 1;
           run.dealt += dmg;
           run.maxHit = Math.max(run.maxHit, dmg);
+          if (bb.eBurst < 100) bb.eBurst = Math.min(100, bb.eBurst + 3); // 受击怒气
         }
         if (f2.hp <= 0 && !bb.over) {
           bb.over = true;
@@ -792,6 +898,19 @@ export default function HajimiBattle() {
   }, [synth]);
 
   const koCheck = (bb: Battle): void => {
+    if (bb.over) return;
+    if (bb.p.hp <= 0) {
+      bb.over = true;
+      bb.overT = 0;
+      bb.winner = "e";
+      bb.shake = 30;
+      bb.qte = "none";
+      const pp = posOf("p");
+      bb.pAnim = { kind: "ko", t: 0, dur: 1.2 };
+      burst(bb, pp.x, pp.y, 60, ["#ffffff", "#ff5e5e", "#b04cff", "#ff9b3d"], 600, "star", 10, 1.2, 400);
+      synth().ko();
+      return;
+    }
     if (bb.e.hp <= 0 && !bb.over) {
       bb.over = true;
       bb.overT = 0;
@@ -807,7 +926,10 @@ export default function HajimiBattle() {
   const startQte = useCallback((): void => {
     const b = battleRef.current;
     if (!b || b.over || b.intro > 0 || screenRef.current !== "battle") return;
-    if (!b.burstReady || b.qte !== "none") return;
+    if (!b.burstReady) return;
+    if (b.qte === "ewarn") { startClash(false); return; }
+    if (b.qte !== "none") return;
+    if (b.eBurst >= CLASH_BACK_THRESHOLD && b.e.hp > 0) { startClash(true); return; }
     b.qte = "active";
     b.qteT = QTE_DUR;
     b.qteHits = 0;
@@ -904,19 +1026,192 @@ export default function HajimiBattle() {
     if (b.e.hp <= 0) koCheck(b);
   };
 
+
+  const playerKoSafe = (b: Battle): void => { if (b.p.hp <= 0 || b.e.hp <= 0) koCheck(b); };
+
+  const beginEnemyWarn = (b: Battle): void => {
+    if (b.over || b.qte !== "none" || b.eBurst < 100) return;
+    b.qte = "ewarn";
+    b.warnT = E_WARN_DUR;
+    b.buf = null;
+    b.enemyTele = 0;
+    b.flash = 0.35;
+    b.flashColor = "#ff3b6b";
+    b.shake = 10;
+    b.eAnim = { kind: "hiss", t: 0, dur: 0.6 };
+    synth().warn();
+    setTick((x: number) => x + 1);
+  };
+
+  const startClash = (forced: boolean): void => {
+    const b = battleRef.current;
+    if (!b || b.over || screenRef.current !== "battle") return;
+    if (!(b.qte === "none" || b.qte === "ewarn")) return;
+    b.qte = "clash";
+    b.clashPos = 50;
+    b.clashT = CLASH_DUR;
+    b.clashPushAcc = 0;
+    b.clashTaps = 0;
+    b.clashEndT = 0;
+    b.clashForced = forced;
+    b.buf = null;
+    b.flash = 0.6;
+    b.flashColor = "#ffffff";
+    b.shake = 18;
+    float(b, STAGE_W * 0.5, STAGE_H * 0.3, forced ? "对手强行开大迎击！" : "宿命大招对轰！！", "#ffe08a", 54, 1.2, "#3d0010");
+    synth().qteStart();
+    window.setTimeout(() => { document.querySelector(".hb-clash")?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, 80);
+    setTick((x: number) => x + 1);
+  };
+
+  const clashTap = useCallback((): void => {
+    const b = battleRef.current;
+    if (!b || b.over || b.qte !== "clash") return;
+    b.clashTaps += 1;
+    b.clashPos = Math.min(100, b.clashPos + 3.4);
+    const cx = clashPoint(b.clashPos).x;
+    const cy = clashPoint(b.clashPos).y;
+    burst(b, cx, cy, 8, ["#ffffff", "#9ff3ff", "#ffe08a", "#ff5ea8", "#c77dff"], 420, "spark", 6, 0.35, 200);
+    b.parts.push({ x: cx, y: cy, vx: 0, vy: 0, life: 0.2, max: 0.2, size: 22, color: "#ffffff", kind: "ring", g: 0, rot: 0 });
+    b.shake = Math.max(b.shake, 7);
+    synth().clashHit(b.clashTaps);
+    if (b.clashPos >= 100) endClash();
+    setTick((x: number) => x + 1);
+  }, [synth]);
+
+  const endClash = (): void => {
+    const b = battleRef.current;
+    if (!b || b.qte !== "clash") return;
+    b.clashWon = b.clashPos >= 50;
+    b.qte = "clashend";
+    b.clashEndT = 0;
+    b.hitstop = 0.3;
+    b.flash = 0.9;
+    b.flashColor = "#ffffff";
+    setTick((x: number) => x + 1);
+  };
+
+  const resolveClash = (b: Battle): void => {
+    const run = runRef.current;
+    if (b.clashWon) {
+      const fp = posOf("e");
+      const bonus = b.clashPos >= 100 ? 1.5 : b.clashPos >= 75 ? 1.25 : 1;
+      const dmg = Math.max(1, Math.round(b.p.atk * 3.0 * (1 + 0.32 * b.p.hiss) * (1 - drOf(b.e.glare)) * bonus));
+      b.e.hp = Math.max(0, b.e.hp - dmg);
+      run.dealt += dmg;
+      run.maxHit = Math.max(run.maxHit, dmg);
+      b.eAnim = b.e.hp <= 0 ? { kind: "ko", t: 0, dur: 1.2 } : { kind: "hit", t: 0, dur: 0.7 };
+      b.shake = 44;
+      b.flash = 0.8; b.flashColor = "#e6fbff";
+      for (let i = 0; i < 16; i++) b.parts.push({ x: fp.x, y: fp.y, vx: 0, vy: 0, life: 0.6, max: 0.6, size: 260, color: i % 2 ? "#bff6ff" : "#fff6d0", kind: "ray", g: 0, rot: (i / 16) * Math.PI * 2 });
+      for (let i = 0; i < 3; i++) b.parts.push({ x: fp.x, y: fp.y, vx: 0, vy: 0, life: 0.7 + i * 0.15, max: 0.7 + i * 0.15, size: 60 + i * 30, color: i % 2 ? "#9ff3ff" : "#fff1b0", kind: "ring", g: 0, rot: 0 });
+      burst(b, fp.x, fp.y, 80, ["#ffffff", "#9ff3ff", "#7cc8ff", "#ffe9a3", "#d8c8ff"], 800, "star", 12, 1.3, 300);
+      float(b, fp.x, fp.y - 90, String(dmg), "#e6fbff", 96, 1.8, "#062a4a");
+      float(b, STAGE_W * 0.5, STAGE_H * 0.2, "💥 对轰完胜！粉碎敌方大招！" + (bonus > 1 ? " ×" + bonus : ""), "#fff1b0", 42, 1.7, "#3d2a00");
+      synth().finisher();
+    } else {
+      const pp = posOf("p");
+      const dmg = Math.max(1, Math.round(b.e.atk * 3.4 * (1 + 0.32 * b.e.hiss) * (1 - drOf(b.p.glare))));
+      b.p.hp = Math.max(0, b.p.hp - dmg);
+      b.pAnim = b.p.hp <= 0 ? { kind: "ko", t: 0, dur: 1.2 } : { kind: "hit", t: 0, dur: 0.7 };
+      b.shake = 44;
+      b.flash = 0.7; b.flashColor = "#ff5e8a";
+      burst(b, pp.x, pp.y, 80, ["#ffffff", "#ff4d8d", "#b04cff", "#ff9b3d"], 800, "star", 12, 1.3, 300);
+      float(b, pp.x, pp.y - 100, "-" + dmg, "#ff7ba8", 90, 1.8, "#3d0010");
+      float(b, STAGE_W * 0.5, STAGE_H * 0.2, "💀 对轰落败！被敌方大招轰飞！", "#ff7ba8", 42, 1.7, "#3d0010");
+      synth().finisher();
+    }
+    b.burst = 0;
+    b.burstReady = false;
+    b.eBurst = 0;
+    playerKoSafe(b);
+  };
+
+  const startEnemyUlt = (b: Battle): void => {
+    if (b.over) return;
+    b.qte = "eult";
+    b.eultT = EULT_DUR;
+    b.eultAcc = 0;
+    b.eultHits = 0;
+    b.guard = 0;
+    b.guardTaps = 0;
+    b.eultEndT = 0;
+    b.buf = null;
+    b.eBurst = 0;
+    b.flash = 0.45;
+    b.flashColor = "#ff3b6b";
+    float(b, STAGE_W * 0.5, STAGE_H * 0.3, "🔥 敌方终极连打！！", "#ff6b9a", 54, 1.1, "#3d0010");
+    synth().qteStart();
+    window.setTimeout(() => { document.querySelector(".hb-guard")?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, 80);
+    setTick((x: number) => x + 1);
+  };
+
+  const enemyUltHit = (b: Battle): void => {
+    b.eultHits += 1;
+    const pp = posOf("p");
+    const fp = posOf("e");
+    b.shots.push({
+      x0: fp.x - 20, y0: fp.y + 10, x1: pp.x + (Math.random() - 0.5) * 70, y1: pp.y - 20 + (Math.random() - 0.5) * 60,
+      t: 0, dur: 0.14, arc: (Math.random() - 0.5) * 100, size: 22 + Math.random() * 8, hue: 0, foe: true,
+    });
+    const dmg = Math.max(1, Math.round(b.e.atk * 0.2 * (1 + 0.32 * b.e.hiss) * (1 - drOf(b.p.glare)) * (1 - b.guard) * (0.9 + Math.random() * 0.2)));
+    b.p.hp = Math.max(0, b.p.hp - dmg);
+    b.pAnim = b.p.hp <= 0 ? { kind: "ko", t: 0, dur: 1.2 } : { kind: "hit", t: 0, dur: 0.16 };
+    const ix = pp.x + (Math.random() - 0.5) * 60;
+    const iy = pp.y - 20 + (Math.random() - 0.5) * 50;
+    burst(b, ix, iy, 8, ["#ffffff", "#ff4d8d", "#b04cff", "#ff9b3d"], 360, "spark", 6, 0.4, 300);
+    float(b, pp.x + (Math.random() - 0.5) * 100, pp.y - 90 + (Math.random() - 0.5) * 40, "-" + dmg, "#ff8fb5", 28, 0.6, "#3d0010");
+    b.shake = Math.max(b.shake, 8);
+    synth().enemyUltHit(b.eultHits);
+    if (b.p.hp <= 0) koCheck(b);
+  };
+
+  const guardTap = useCallback((): void => {
+    const b = battleRef.current;
+    if (!b || b.over || b.qte !== "eult") return;
+    b.guardTaps += 1;
+    b.guard = Math.min(0.4, b.guard + 0.04);
+    if (!b.burstReady) {
+      b.burst = Math.min(100, b.burst + 2);
+      if (b.burst >= 100) { b.burstReady = true; synth().chargeReady(); }
+    }
+    const pp = posOf("p");
+    b.parts.push({ x: pp.x + 20, y: pp.y - 40, vx: 0, vy: 0, life: 0.25, max: 0.25, size: 40, color: "#9ff3ff", kind: "ring", g: 0, rot: 0 });
+    synth().guardSfx();
+    setTick((x: number) => x + 1);
+  }, [synth]);
+
+  const enemyUltFinish = (b: Battle): void => {
+    const pp = posOf("p");
+    const dmg = Math.max(1, Math.round(b.e.atk * 1.9 * (1 + 0.32 * b.e.hiss) * (1 - drOf(b.p.glare)) * (1 - b.guard)));
+    b.p.hp = Math.max(0, b.p.hp - dmg);
+    b.pAnim = b.p.hp <= 0 ? { kind: "ko", t: 0, dur: 1.2 } : { kind: "hit", t: 0, dur: 0.7 };
+    b.shake = 40;
+    b.hitstop = 0.14;
+    b.flash = 0.7; b.flashColor = "#ff5e8a";
+    burst(b, pp.x, pp.y - 20, 70, ["#ffffff", "#ff4d8d", "#b04cff", "#ff9b3d"], 760, "star", 12, 1.2, 300);
+    for (let i = 0; i < 3; i++) b.parts.push({ x: pp.x, y: pp.y - 20, vx: 0, vy: 0, life: 0.7 + i * 0.12, max: 0.7 + i * 0.12, size: 50 + i * 30, color: i % 2 ? "#ff5ea8" : "#c77dff", kind: "ring", g: 0, rot: 0 });
+    float(b, pp.x, pp.y - 110, "-" + dmg, "#ff7ba8", 88, 1.7, "#3d0010");
+    float(b, STAGE_W * 0.5, STAGE_H * 0.2, "深渊星尘轰！！" + (b.guard > 0 ? "（硬扛减伤 " + Math.round(b.guard * 100) + "%）" : ""), "#ff8fb5", 42, 1.5, "#3d0010");
+    synth().finisher();
+    if (b.p.hp <= 0) koCheck(b);
+  };
+
   const chooseEnemySkill = (b: Battle): SkillId => {
     const e = b.e;
     const p = b.p;
     const stage = b.stage;
     const hpR = e.hp / e.maxHp;
     const r = Math.random();
-    if (hpR < 0.35 && r < 0.4) return "gum";
-    if (stage === 0) return r < 0.55 ? "punch" : r < 0.75 ? "hiss" : r < 0.9 ? "glare" : "gum";
-    if (e.hiss < 2 + stage && r < 0.36) return "hiss";
-    if (p.hiss >= 3 && e.glare < p.hiss && r < 0.58) return "glare";
-    if (r < 0.74) return "punch";
-    if (r < 0.87) return "hiss";
-    if (r < 0.95) return "glare";
+    if (hpR < 0.4 && e.hp < e.maxHp && r < (stage >= 3 ? 0.62 : 0.48)) return "gum";
+    if (stage === 0) return r < 0.5 ? "punch" : r < 0.76 ? "hiss" : r < 0.92 ? "glare" : "gum";
+    // 玩家叠了很多哈气：优先开王之斜视顶住
+    if (p.hiss >= 2 && e.glare < p.hiss + (stage >= 4 ? 1 : 0) && r < 0.66) return "glare";
+    // 先叠哈气再出拳
+    if (e.hiss < 3 + Math.floor(stage * 0.8) && r < 0.5) return "hiss";
+    if (r < 0.72) return "punch";
+    if (r < 0.86) return "hiss";
+    if (r < 0.96) return "glare";
     return "gum";
   };
 
@@ -933,6 +1228,7 @@ export default function HajimiBattle() {
       if (b.hitstop > 0) { b.hitstop -= dt; dt *= 0.15; }
       if (b.intro > 0) b.intro -= dt;
       else if (!b.over) { b.time += dt; runRef.current.time += dt; }
+      if (b.over && b.qte !== "none") b.qte = "none";
       if (b.qte === "active") {
         b.qteT -= dt;
         if (b.qteT <= 0) { b.qteT = 0; endQte(); }
@@ -940,6 +1236,48 @@ export default function HajimiBattle() {
         b.finishT += dt;
         if (b.finishT >= 0.3 && b.finishDmg === 0) doFinisher(b);
         if (b.finishT >= 1.0) { b.qte = "none"; b.finishDmg = 0; }
+      } else if (b.qte === "ewarn") {
+        b.warnT -= dt;
+        b.shake = Math.max(b.shake, 2.5);
+        if (Math.random() < dt * 12) { const fp = posOf("e"); burst(b, fp.x, fp.y - 20, 2, ["#ff4d8d", "#b04cff", "#ff9b3d"], 200, "star", 7, 0.5, -100); }
+        if (b.warnT <= 0) { b.warnT = 0; startEnemyUlt(b); }
+      } else if (b.qte === "clash") {
+        b.clashT -= dt;
+        b.clashPushAcc += dt;
+        const push = 1.15 + b.stage * 0.2 + (b.stage === b.totalStages - 1 && b.totalStages > 1 ? 0.35 : 0);
+        while (b.clashPushAcc >= 0.1) {
+          b.clashPushAcc -= 0.1;
+          b.clashPos = Math.max(0, b.clashPos - push);
+        }
+        if (Math.random() < dt * 30) {
+          const c = clashPoint(b.clashPos);
+          burst(b, c.x, c.y, 2, ["#ffffff", "#9ff3ff", "#ff5ea8", "#ffe08a"], 300, "spark", 5, 0.3, 100);
+        }
+        b.shake = Math.max(b.shake, 3);
+        if (b.clashPos <= 0) endClash();
+        else if (b.clashT <= 0) { b.clashT = 0; endClash(); }
+      } else if (b.qte === "clashend") {
+        b.clashEndT += dt;
+        if (b.clashEndT >= 0.3 && b.clashEndT - dt < 0.3) resolveClash(b);
+        if (b.clashEndT >= 1.5) b.qte = "none";
+      } else if (b.qte === "eult") {
+        b.eultT -= dt;
+        b.eultAcc += dt;
+        while (b.eultAcc >= 0.2 && b.qte === "eult" && !b.over) {
+          b.eultAcc -= 0.2;
+          enemyUltHit(b);
+        }
+        if (b.qte === "eult" && b.eultT <= 0) {
+          b.eultT = 0;
+          b.qte = "eultend";
+          b.eultEndT = 0;
+          b.hitstop = 0.2;
+          b.flash = 0.6; b.flashColor = "#ffb3d1";
+        }
+      } else if (b.qte === "eultend") {
+        b.eultEndT += dt;
+        if (b.eultEndT >= 0.25 && b.eultEndT - dt < 0.25) enemyUltFinish(b);
+        if (b.eultEndT >= 1.3) b.qte = "none";
       }
       for (const sh of b.shots) sh.t += dt;
       b.shots = b.shots.filter((sh: Shot) => sh.t < sh.dur + 0.12);
@@ -954,6 +1292,7 @@ export default function HajimiBattle() {
         b.buf = null;
         useSkill("p", sk);
       }
+      if (!b.over && b.intro <= 0 && b.qte === "none" && b.eBurst >= 100) beginEnemyWarn(b);
       if (!b.over && b.intro <= 0 && b.qte === "none") {
         b.enemyTimer -= dt;
         if (b.enemyTimer <= 0.55 && b.enemyTele === 0) {
@@ -1014,6 +1353,15 @@ export default function HajimiBattle() {
       if (screenRef.current !== "battle") return;
       const k = ev.key.toLowerCase();
       const bb = battleRef.current;
+      const mash = k === " " || k === "enter" || ["1", "2", "3", "4", "q", "w", "e", "r"].includes(k);
+      if (bb && bb.qte === "clash") { if (mash) { ev.preventDefault(); clashTap(); } return; }
+      if (bb && bb.qte === "eult") { if (mash) { ev.preventDefault(); guardTap(); } return; }
+      if (bb && (bb.qte === "ewarn" || bb.qte === "clashend" || bb.qte === "eultend" || bb.qte === "finish")) {
+        if (k === " " && bb.qte === "ewarn" && bb.burstReady) { ev.preventDefault(); if (!ev.repeat) startClash(false); }
+        else if (mash) ev.preventDefault();
+        if (bb.qte === "ewarn" && bb.burstReady) return;
+        if (bb.qte !== "ewarn") return;
+      }
       if (bb && bb.qte === "active") {
         if (k === " " || k === "enter" || ["1", "2", "3", "4", "q", "w", "e", "r"].includes(k)) {
           ev.preventDefault();
@@ -1028,7 +1376,7 @@ export default function HajimiBattle() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [useSkill, qteTap, startQte]);
+  }, [useSkill, qteTap, startQte, clashTap, guardTap]);
 
   useEffect(() => () => { synthRef.current?.stopMusic(); }, []);
 
@@ -1187,6 +1535,14 @@ export default function HajimiBattle() {
             <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: clamp(1 - b.enemyTimer / b.enemyInterval, 0, 1) * 100 + "%", background: b.enemyTele ? "#ff4d6d" : "#9b8cff" }} />
           </div>
         )}
+        {side === "e" && (
+          <div className="hb-eburst-wrap">
+            <div className="hb-eburst-label"><span>🔥 敌方爆发槽</span><span>{Math.round(b.eBurst)}%</span></div>
+            <div className={"hb-eburst" + (b.eBurst >= 100 ? " full" : "")}>
+              <div className="hb-eburst-fill" style={{ width: b.eBurst + "%" }} />
+            </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -1309,7 +1665,7 @@ export default function HajimiBattle() {
           </div>
           {narrow && b && <div className="hb-dock">{hud("p", true)}</div>}
 
-          <div className="hb-stage" ref={stageRef} onPointerDown={() => { const bb = battleRef.current; if (bb && bb.qte === "active") qteTap(); }}>
+          <div className="hb-stage" ref={stageRef} onPointerDown={() => { const bb = battleRef.current; if (!bb) return; if (bb.qte === "active") qteTap(); else if (bb.qte === "clash") clashTap(); else if (bb.qte === "eult") guardTap(); }}>
             <div className="hb-speed" />
             <div className="hb-speed2" />
             <div className="hb-floor" />
@@ -1320,7 +1676,7 @@ export default function HajimiBattle() {
             <canvas ref={canvasRef} className="hb-canvas" />
             {hud("e")}
             {!narrow && hud("p")}
-            {b && b.p.combo >= 2 && (
+            {b && b.p.combo >= 2 && b.qte === "none" && (
               <div className="hb-combo" style={{ fontSize: narrow ? 14 : 26, top: narrow ? "24%" : "3%" }}>
                 <div style={{ fontSize: narrow ? 28 : 50, lineHeight: 1 }}>{b.p.combo}</div>
                 <div>连击 COMBO!</div>
@@ -1347,10 +1703,23 @@ export default function HajimiBattle() {
             )}
 
             {b && b.qte !== "none" && screen === "battle" && (
-              <div className="hb-qte-cine" aria-hidden="true">
+              <div className={"hb-qte-cine" + (b.qte === "ewarn" || b.qte === "eult" || b.qte === "eultend" ? " foe" : "") + (b.qte === "clash" || b.qte === "clashend" ? " clash" : "")} aria-hidden="true">
                 <div className="hb-qte-lines" />
-                <div className="hb-qte-title">{b.qte === "finish" ? "终结一击！！" : "钻石星尘基米拳 · 疯狂连点！"}</div>
               </div>
+            )}
+            {b && b.qte !== "none" && screen === "battle" && !b.over && (
+              <div className="hb-cine-banner-wrap">
+              <div className={"hb-cine-banner" + (b.qte === "ewarn" || b.qte === "eult" || b.qte === "eultend" ? " foe" : "") + (b.qte === "clash" || b.qte === "clashend" ? " clash" : "")}>
+                {b.qte === "finish" ? "终结一击！！"
+                  : b.qte === "active" ? "✨ 钻石星尘基米拳 · 疯狂连点！"
+                  : b.qte === "ewarn" ? "⚠️ 敌方大招蓄力！【深渊星尘轰】即将爆发！"
+                  : b.qte === "clash" || b.qte === "clashend" ? "⚔️ 宿命大招对轰！"
+                  : "🔥 敌方终极连打！"}
+              </div>
+              </div>
+            )}
+            {b && b.qte === "ewarn" && screen === "battle" && !b.over && (
+              <div className="hb-warn-count">{Math.max(0, b.warnT).toFixed(1)}</div>
             )}
             {b && b.qte === "active" && screen === "battle" && (
               <div className="hb-qte-hits" style={{ color: QTE_TIERS[qteTier(b.qteHits)].color }}>
@@ -1412,7 +1781,7 @@ export default function HajimiBattle() {
             )}
           </div>
 
-          {b && screen === "battle" && b.qte === "none" && (
+          {b && screen === "battle" && (b.qte === "none" || b.qte === "ewarn") && (
             <div className="hb-burst">
               <div className="hb-burst-head">
                 <span>✨ 钻石星尘槽</span>
@@ -1422,14 +1791,60 @@ export default function HajimiBattle() {
                 <div className="hb-burst-fill" style={{ width: b.burst + "%" }} />
                 <div className="hb-burst-shine" />
               </div>
-              {b.burstReady && !b.over && (
+              {b.burstReady && !b.over && b.qte === "none" && (
                 <button className="hb-burst-go" onPointerDown={(ev: PointerEvent<HTMLButtonElement>) => { ev.preventDefault(); startQte(); }}>
-                  ⚡ 发动：钻石星尘基米拳！<small>(空格 / 点击)</small>
+                  {b.eBurst >= CLASH_BACK_THRESHOLD ? "⚔️ 发动大招！对手可能迎击对轰！" : "⚡ 发动：钻石星尘基米拳！"}<small>(空格 / 点击)</small>
                 </button>
               )}
             </div>
           )}
-          {b && b.qte !== "none" && screen === "battle" && (
+          {b && screen === "battle" && b.qte === "ewarn" && !b.over && (
+            <div className="hb-ewarn">
+              <div className="hb-ewarn-title">⚠️ 敌方大招蓄力！【深渊星尘轰】即将爆发！</div>
+              <div className="hb-ewarn-bar"><div style={{ width: (b.warnT / E_WARN_DUR) * 100 + "%" }} /></div>
+              {b.burstReady ? (
+                <button className="hb-clash-go" onPointerDown={(ev: PointerEvent<HTMLButtonElement>) => { ev.preventDefault(); startClash(false); }}>
+                  ⚔️ 宿命对轰！<small>(空格 / 点击)</small>
+                </button>
+              ) : (
+                <div className="hb-ewarn-sub">钻石星尘槽还没满——准备狂点「🛡️ 硬扛」减伤！（当前 {Math.round(b.burst)}%）</div>
+              )}
+            </div>
+          )}
+          {b && screen === "battle" && (b.qte === "clash" || b.qte === "clashend") && (
+            <div className="hb-clash" onPointerDown={(ev: PointerEvent<HTMLDivElement>) => { ev.preventDefault(); clashTap(); }}>
+              <div className="hb-qte-head">
+                <span>⚔️ 宿命大招对轰！{b.clashForced ? "（对手强行开大迎击！）" : ""}</span>
+                <span className="hb-qte-time">{b.qte === "clash" ? b.clashT.toFixed(1) + "s" : b.clashWon ? "完胜！" : "落败…"}</span>
+              </div>
+              <div className="hb-clash-labels"><span>◀ 我方 钻石星尘基米拳</span><span>深渊星尘轰 敌方 ▶</span></div>
+              <div className="hb-clash-bar">
+                <div className="hb-clash-foe" style={{ width: b.clashPos + "%" }} />
+                <div className="hb-clash-mid" />
+                <div className="hb-clash-knob" style={{ left: b.clashPos + "%" }}>💥</div>
+              </div>
+              <div className="hb-clash-hint">{b.clashPos >= 50 ? "压制中！保持狂点！" : "被压制了！快狂点推回去！"}</div>
+              <button className="hb-clash-btn" onPointerDown={(ev: PointerEvent<HTMLButtonElement>) => { ev.preventDefault(); ev.stopPropagation(); clashTap(); }}>
+                <span className="hb-qte-btn-hits">⚔️ 狂点对轰！！</span>
+                <span>（点击 / 空格 / 1-4 / QWER）· 已推 {b.clashTaps} 次</span>
+              </button>
+            </div>
+          )}
+          {b && screen === "battle" && (b.qte === "eult" || b.qte === "eultend") && (
+            <div className="hb-guard" onPointerDown={(ev: PointerEvent<HTMLDivElement>) => { ev.preventDefault(); guardTap(); }}>
+              <div className="hb-qte-head">
+                <span>🔥 敌方终极连打！</span>
+                <span className="hb-qte-time">{b.qte === "eult" ? b.eultT.toFixed(1) + "s" : "终结！"}</span>
+              </div>
+              <div className="hb-guard-stats"><span>🛡️ 硬扛减伤 {Math.round(b.guard * 100)}% / 40%</span><span>✨ 钻石星尘槽 {Math.round(b.burst)}%</span></div>
+              <div className="hb-qte-bar"><div className="hb-guard-fill" style={{ width: (b.guard / 0.4) * 100 + "%" }} /></div>
+              <button className="hb-guard-btn" onPointerDown={(ev: PointerEvent<HTMLButtonElement>) => { ev.preventDefault(); ev.stopPropagation(); guardTap(); }}>
+                <span className="hb-qte-btn-hits">🛡️ 狂点硬扛！</span>
+                <span>（减伤 + 攒气）· 点击 / 空格 / 1-4 / QWER</span>
+              </button>
+            </div>
+          )}
+          {b && (b.qte === "active" || b.qte === "finish") && screen === "battle" && (
             <div className="hb-qte" onPointerDown={(ev: PointerEvent<HTMLDivElement>) => { ev.preventDefault(); qteTap(); }}>
               <div className="hb-qte-head">
                 <span>✨ 钻石星尘基米拳 · 疯狂连点！</span>
@@ -1447,7 +1862,7 @@ export default function HajimiBattle() {
               </button>
             </div>
           )}
-          <div className="hb-skills" style={b && b.qte !== "none" && screen === "battle" ? { display: "none" } : undefined}>
+          <div className="hb-skills" style={b && b.qte !== "none" && b.qte !== "ewarn" && screen === "battle" ? { display: "none" } : undefined}>
             {SKILLS.map((sk: SkillDef) => skillBtn(sk))}
           </div>
           <div style={{ marginTop: 8, fontSize: 12, color: theme.text.secondary, textAlign: "center" }}>
@@ -1644,10 +2059,11 @@ function drawFx(cv: HTMLCanvasElement | null, b: Battle): void {
     ctx.globalAlpha = fade;
     ctx.translate(x, y);
     ctx.rotate(ang + sh.t * 20);
-    ctx.shadowColor = sh.hue === 1 ? "#ffd166" : "#7ce8ff";
+    ctx.shadowColor = sh.foe ? "#ff3b8d" : sh.hue === 1 ? "#ffd166" : "#7ce8ff";
     ctx.shadowBlur = 22;
     const g = ctx.createLinearGradient(-sz, -sz, sz, sz);
-    if (sh.hue === 1) { g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "#ffe9a3"); g.addColorStop(1, "#ffb627"); }
+    if (sh.foe) { g.addColorStop(0, "#ffe0f0"); g.addColorStop(0.5, "#ff4d8d"); g.addColorStop(1, "#7a1cc9"); }
+    else if (sh.hue === 1) { g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "#ffe9a3"); g.addColorStop(1, "#ffb627"); }
     else { g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "#bff6ff"); g.addColorStop(1, "#3aa8ff"); }
     ctx.fillStyle = g;
     ctx.strokeStyle = "rgba(255,255,255,.95)";
@@ -1668,7 +2084,7 @@ function drawFx(cv: HTMLCanvasElement | null, b: Battle): void {
     if (k < 1) {
       ctx.save();
       ctx.globalAlpha = 0.45;
-      ctx.strokeStyle = sh.hue === 1 ? "#ffe9a3" : "#bff6ff";
+      ctx.strokeStyle = sh.foe ? "#ff8fc0" : sh.hue === 1 ? "#ffe9a3" : "#bff6ff";
       ctx.lineWidth = 6;
       ctx.lineCap = "round";
       const px = sh.x0 + (sh.x1 - sh.x0) * Math.max(0, e - 0.35);
@@ -1751,6 +2167,67 @@ function drawFx(cv: HTMLCanvasElement | null, b: Battle): void {
     ctx.strokeText(f.text, 0, 0);
     ctx.fillStyle = f.color;
     ctx.fillText(f.text, 0, 0);
+    ctx.restore();
+  }
+
+  if (b.qte === "clash" || b.qte === "clashend") {
+    const c = clashPoint(b.clashPos);
+    const p0 = { x: STAGE_W * 0.2, y: STAGE_H * 0.78 };
+    const e0 = { x: STAGE_W * 0.82, y: STAGE_H * 0.24 };
+    const beam = (a: { x: number; y: number }, col1: string, col2: string, w: number): void => {
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      const g = ctx.createLinearGradient(a.x, a.y, c.x, c.y);
+      g.addColorStop(0, col1);
+      g.addColorStop(1, col2);
+      ctx.strokeStyle = g;
+      ctx.lineCap = "round";
+      ctx.lineWidth = w * 2.2;
+      ctx.globalAlpha = 0.35;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(c.x, c.y); ctx.stroke();
+      ctx.lineWidth = w;
+      ctx.globalAlpha = 0.9;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(c.x, c.y); ctx.stroke();
+      ctx.strokeStyle = "rgba(255,255,255,.95)";
+      ctx.lineWidth = w * 0.28;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(c.x, c.y); ctx.stroke();
+      ctx.restore();
+    };
+    const pulse = 1 + 0.12 * Math.sin(b.time * 40 + b.clashT * 30);
+    beam(p0, "rgba(120,220,255,.9)", "rgba(255,236,170,.95)", 34 * pulse);
+    beam(e0, "rgba(190,60,255,.9)", "rgba(255,70,120,.95)", 34 * pulse);
+    // 对轰碰撞能量球
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const R = (46 + 10 * Math.sin(b.clashT * 25)) * (b.qte === "clashend" ? 1.8 : 1);
+    const orb = ctx.createRadialGradient(c.x, c.y, 2, c.x, c.y, R);
+    orb.addColorStop(0, "rgba(255,255,255,1)");
+    orb.addColorStop(0.35, "rgba(255,240,200,.85)");
+    orb.addColorStop(0.7, "rgba(255,120,220,.45)");
+    orb.addColorStop(1, "rgba(120,200,255,0)");
+    ctx.fillStyle = orb;
+    ctx.beginPath(); ctx.arc(c.x, c.y, R, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.8)";
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2 + b.clashT * 3;
+      const r1 = R * 0.8, r2 = R * (1.3 + 0.3 * Math.sin(i * 2 + b.clashT * 20));
+      ctx.beginPath(); ctx.moveTo(c.x + Math.cos(a) * r1, c.y + Math.sin(a) * r1); ctx.lineTo(c.x + Math.cos(a) * r2, c.y + Math.sin(a) * r2); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  if (b.qte === "ewarn") {
+    const fp = { x: STAGE_W * 0.75, y: STAGE_H * 0.38 };
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const k = 1 - b.warnT / E_WARN_DUR;
+    const R = 60 + 120 * k;
+    const g = ctx.createRadialGradient(fp.x, fp.y - 20, 10, fp.x, fp.y - 20, R);
+    g.addColorStop(0, "rgba(255,80,140,.55)");
+    g.addColorStop(0.7, "rgba(160,40,220,.3)");
+    g.addColorStop(1, "rgba(120,0,60,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(fp.x, fp.y - 20, R, 0, Math.PI * 2); ctx.fill();
     ctx.restore();
   }
 
