@@ -85,6 +85,19 @@ function Sprite(props: { id: string; alt: string }) {
 
 const drOf = (glare: number): number => 1 - 1 / (1 + 0.22 * glare);
 
+// 真猫梗技能音效（Web Audio AudioBuffer 采样器）
+type MemeSfx = "punch" | "hiss" | "chew" | "glare" | "ko";
+const MEME_SFX_FILES: Record<MemeSfx, string> = {
+  punch: "sfx/sfx_punch.mp3",
+  hiss: "sfx/sfx_hiss.mp3",
+  chew: "sfx/sfx_chew.mp3",
+  glare: "sfx/sfx_glare.mp3",
+  ko: "sfx/sfx_ko.mp3",
+};
+const MEME_SFX_VOL: Record<MemeSfx, number> = { punch: 0.88, hiss: 0.92, chew: 0.86, glare: 0.82, ko: 0.9 };
+const MEME_SFX_STATUS: { loaded: string[]; failed: string[]; played: Record<string, number> } = { loaded: [], failed: [], played: {} };
+try { (window as unknown as { __hajimiSfx?: typeof MEME_SFX_STATUS }).__hajimiSfx = MEME_SFX_STATUS; } catch { /* ignore */ }
+
 class Synth {
   ctx: AudioContext | null = null;
   master: GainNode | null = null;
@@ -97,6 +110,52 @@ class Synth {
   step = 0;
   nextTime = 0;
   bpm = 148;
+
+  samples: Partial<Record<MemeSfx, AudioBuffer>> = {};
+  samplesRequested = false;
+  activeVoices = 0;
+
+  // 预加载并解码真猫梗音效；失败时静默回退到原合成音效
+  loadSamples(): void {
+    if (this.samplesRequested || !this.ctx || typeof fetch !== "function") return;
+    this.samplesRequested = true;
+    const ctx = this.ctx;
+    (Object.keys(MEME_SFX_FILES) as MemeSfx[]).forEach((k: MemeSfx) => {
+      try {
+        fetch("./" + MEME_SFX_FILES[k])
+          .then((res: Response) => { if (!res.ok) throw new Error("HTTP " + res.status); return res.arrayBuffer(); })
+          .then((buf: ArrayBuffer) => new Promise<AudioBuffer>((resolve, reject) => {
+            try {
+              const ret = ctx.decodeAudioData(buf, (b: AudioBuffer) => resolve(b), (e: unknown) => reject(e));
+              if (ret && typeof (ret as Promise<AudioBuffer>).then === "function") (ret as Promise<AudioBuffer>).then(resolve, reject);
+            } catch (e) { reject(e); }
+          }))
+          .then((b: AudioBuffer) => { this.samples[k] = b; MEME_SFX_STATUS.loaded.push(k); })
+          .catch(() => { MEME_SFX_STATUS.failed.push(k); });
+      } catch { MEME_SFX_STATUS.failed.push(k); }
+    });
+  }
+
+  // 每次播放新建一个 AudioBufferSourceNode，狂点时可无缝叠放
+  playSample(k: MemeSfx, rate = 1, volMul = 1): boolean {
+    const ctx = this.ctx; const buf = this.samples[k];
+    if (!ctx || !buf || !this.sfx) return false;
+    if (this.activeVoices >= 28) return true; // 叠放过多时丢弃，避免爆音；视为已处理
+    try {
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = Math.max(0.6, Math.min(1.6, rate));
+      const g = ctx.createGain();
+      g.gain.value = MEME_SFX_VOL[k] * volMul;
+      src.connect(g);
+      g.connect(this.sfx);
+      this.activeVoices += 1;
+      src.onended = (): void => { this.activeVoices = Math.max(0, this.activeVoices - 1); try { src.disconnect(); g.disconnect(); } catch { /* ignore */ } };
+      src.start();
+      MEME_SFX_STATUS.played[k] = (MEME_SFX_STATUS.played[k] ?? 0) + 1;
+      return true;
+    } catch { return false; }
+  }
 
   ensure(): AudioContext | null {
     if (typeof window === "undefined") return null;
@@ -124,6 +183,7 @@ class Synth {
       for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
     }
     if (this.ctx.state === "suspended") void this.ctx.resume();
+    this.loadSamples();
     return this.ctx;
   }
 
@@ -231,9 +291,16 @@ class Synth {
     }
   }
 
-  punch(combo: number, crit: boolean): void {
+  punch(combo: number, crit: boolean, enemy = false): void {
     const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    const real = this.playSample("punch", (enemy ? 0.9 : 1.0) + Math.min(combo, 20) * 0.012 + (crit ? 0.06 : 0), enemy ? 0.85 : 1);
     const t = ctx.currentTime; const s = this.sfx;
+    if (real) {
+      // 真实梗音效之上补一层低频冲击，保留打击感
+      this.osc("sine", 170, 40, t, 0.2, 0.7, s);
+      if (crit) this.noise(t, 0.2, 0.25, "highpass", 4000, 8000, s);
+      return;
+    }
     this.osc("sine", 180 + combo * 6, 38, t, 0.28, 1.0, s);
     this.noise(t, 0.09, 0.7, "lowpass", 3500, 300, s);
     this.osc("square", 900 + combo * 30, 200, t, 0.06, 0.25, s);
@@ -242,8 +309,9 @@ class Synth {
       this.noise(t, 0.25, 0.35, "highpass", 4000, 8000, s);
     }
   }
-  hiss(stacks: number): void {
+  hiss(stacks: number, enemy = false): void {
     const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    if (this.playSample("hiss", (enemy ? 0.9 : 1.0) + Math.min(stacks, 14) * 0.02, enemy ? 0.9 : 1)) return;
     const t = ctx.currentTime; const s = this.sfx;
     this.noise(t, 0.42, 0.55, "bandpass", 1800, 5200, s, 2.2);
     this.noise(t + 0.05, 0.35, 0.3, "highpass", 4000, 7000, s);
@@ -251,8 +319,9 @@ class Synth {
     this.osc("sawtooth", 220 + p * 22, 660 + p * 45, t, 0.35, 0.16, s, 0.02);
     this.osc("square", 440 + p * 30, 1320 + p * 60, t + 0.12, 0.2, 0.08, s, 0.02);
   }
-  gum(): void {
+  gum(enemy = false): void {
     const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    if (this.playSample("chew", (enemy ? 0.9 : 1.0) + Math.random() * 0.06)) return;
     const t = ctx.currentTime; const s = this.sfx;
     for (let i = 0; i < 3; i++) this.noise(t + i * 0.09, 0.05, 0.45, "bandpass", 900, 400, s, 3);
     this.osc("sine", 300, 900, t + 0.2, 0.18, 0.2, s, 0.05);
@@ -264,8 +333,14 @@ class Synth {
     this.osc("sine", 700, 180, t, 0.08, 0.5, s);
     [784, 988, 1175, 1568].forEach((f: number, i: number) => this.osc("triangle", f, f, t + 0.06 + i * 0.06, 0.22, 0.22, s));
   }
-  glare(): void {
+  glare(stacks = 1, enemy = false): void {
     const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    if (this.playSample("glare", (enemy ? 0.9 : 1.0) + Math.min(stacks, 10) * 0.015, enemy ? 0.9 : 1)) {
+      // 斜视：保留原来的闪光高音，叠在「啊？」猫声上
+      const tg = ctx.currentTime;
+      this.osc("sine", 3000, 6200, tg, 0.3, 0.14, this.sfx, 0.002);
+      return;
+    }
     const t = ctx.currentTime; const s = this.sfx;
     this.osc("sine", 3000, 6200, t, 0.35, 0.22, s, 0.002);
     this.osc("triangle", 4500, 7000, t + 0.05, 0.25, 0.12, s, 0.002);
@@ -278,9 +353,10 @@ class Synth {
   ko(): void {
     const ctx = this.ensure(); if (!ctx || !this.sfx) return;
     const t = ctx.currentTime; const s = this.sfx;
-    this.osc("sine", 140, 28, t, 0.9, 1.1, s);
-    this.noise(t, 0.7, 0.8, "lowpass", 2500, 120, s);
-    this.osc("sawtooth", 400, 60, t, 0.5, 0.3, s);
+    const real = this.playSample("ko", 1.0);
+    this.osc("sine", 140, 28, t, 0.9, real ? 0.8 : 1.1, s);
+    this.noise(t, 0.7, real ? 0.5 : 0.8, "lowpass", 2500, 120, s);
+    if (!real) this.osc("sawtooth", 400, 60, t, 0.5, 0.3, s);
   }
   fanfare(big: boolean): void {
     const ctx = this.ensure(); if (!ctx || !this.sfx) return;
@@ -296,6 +372,8 @@ class Synth {
   }
   crystal(hit: number): void {
     const ctx = this.ensure(); if (!ctx || !this.sfx) return;
+    // 钻石星尘连打：每隔一击叠一声轰拳猫叫，音调随 HIT 数升高
+    if (hit % 2 === 1) this.playSample("punch", 1.0 + Math.min(hit, 30) * 0.0093, 0.62);
     const t = ctx.currentTime; const s = this.sfx;
     const up = Math.pow(2, Math.min(hit, 30) / 22);
     this.osc("sine", 200 * up, 50, t, 0.16, 0.9, s);
@@ -643,7 +721,7 @@ export default function HajimiBattle() {
     const a = findBgm();
     if (a) {
       a.loop = true;
-      a.volume = 0.42;
+      a.volume = 0.36;
       a.muted = false;
       if (a.paused && !userPausedRef.current) {
         const p = a.play();
@@ -685,7 +763,7 @@ export default function HajimiBattle() {
       const s = synth();
       s.stopMusic();
       userPausedRef.current = false;
-      if (bound) { bound.loop = true; bound.volume = 0.42; bound.muted = mutedRef.current; }
+      if (bound) { bound.loop = true; bound.volume = 0.36; bound.muted = mutedRef.current; }
       setBgmState(true);
     };
     const onPause = (): void => {
@@ -700,7 +778,7 @@ export default function HajimiBattle() {
       if (!a) return;
       bound = a;
       a.loop = true;
-      a.volume = 0.42;
+      a.volume = 0.36;
       a.addEventListener("play", onPlay);
       a.addEventListener("pause", onPause);
     };
@@ -841,7 +919,7 @@ export default function HajimiBattle() {
         burst(bb, ix, iy, crit ? 34 : 22, ["#fff7c2", "#ffd166", "#ff7b2c", "#ffffff"], 420 * scale, "spark", 7 * scale, 0.55, 500);
         bb.parts.push({ x: ix, y: iy, vx: 0, vy: 0, life: 0.32, max: 0.32, size: 70 * scale, color: crit ? "#fff07a" : "#ffe8a3", kind: "ring", g: 0, rot: 0 });
         float(bb, fp.x + (Math.random() - 0.5) * 40, fp.y - 70, (crit ? "暴击! " : "") + String(dmg), crit ? "#ffe14d" : side === "p" ? "#ffffff" : "#ff9b9b", (crit ? 50 : 38) * Math.min(scale, 1.5), 0.95);
-        s.punch(me.combo, crit);
+        s.punch(me.combo, crit, side === "e");
         if (side === "p") {
           run.punches += 1;
           run.dealt += dmg;
@@ -865,11 +943,11 @@ export default function HajimiBattle() {
       burst(b, mp.x, mp.y - 20, 12, ["#ff7a1a", "#ffcf5a", "#ff3b1f"], 220, "smoke", 14, 0.6, -120);
       float(b, mp.x, mp.y - 100, "哈——!", "#ff9a2e", 42, 0.8, "#4a1200");
       float(b, mp.x + 60, mp.y - 50, "哈气 x" + me.hiss, "#ffd27a", 22, 0.9, "#4a1200");
-      s.hiss(me.hiss);
+      s.hiss(me.hiss, side === "e");
     } else if (skill === "gum") {
       if (side === "p") b.pAnim = { kind: "gum", t: 0, dur: 0.6 }; else b.eAnim = { kind: "gum", t: 0, dur: 0.6 };
       b.bubbles.push({ side, t: 0 });
-      s.gum();
+      s.gum(side === "e");
       window.setTimeout(() => {
         const bb = battleRef.current;
         if (!bb) return;
@@ -893,7 +971,7 @@ export default function HajimiBattle() {
       for (let i = 0; i < 8; i++) b.parts.push({ x: mp.x, y: mp.y - 10, vx: 0, vy: 0, life: 0.55, max: 0.55, size: 120, color: "#fff1b0", kind: "ray", g: 0, rot: (i / 8) * Math.PI * 2 });
       float(b, mp.x, mp.y - 100, "王之斜视!", "#ffe27a", 36, 0.9, "#3d2a00");
       float(b, mp.x + 60, mp.y - 50, "斜视 x" + me.glare, "#fff1b0", 22, 0.9, "#3d2a00");
-      s.glare();
+      s.glare(me.glare, side === "e");
     }
   }, [synth]);
 
@@ -1379,6 +1457,8 @@ export default function HajimiBattle() {
   }, [useSkill, qteTap, startQte, clashTap, guardTap]);
 
   useEffect(() => () => { synthRef.current?.stopMusic(); }, []);
+  // 页面加载后即开始预取并解码猫梗音效（AudioContext 可在挂起状态下解码）
+  useEffect(() => { try { synth().ensure(); } catch { /* ignore */ } }, [synth]);
 
   const toggleMute = (): void => {
     const s = synth();
